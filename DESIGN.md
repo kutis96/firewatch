@@ -167,6 +167,7 @@ not UART0:
 | nRESET | out | **GPIO25** | ESP32 GPIOs are Hi-Z at power-on → **external 10 k pull-up to 3V3** keeps the module out of reset during ESP32 boot; firmware pulses low deliberately at init |
 | SDA | bidirectional | **GPIO32** | add **4.7 k pull-ups to 3V3** unless the HAT has them (wiki mentions none; ESP32 internal ~45 k pulls are weak for 400 kHz) |
 | SCL | bidirectional | **GPIO33** | ditto; module I²C addr defaults to 0x40 |
+| *(user button)* | in | **GPIO13** | factory-reset / re-provision button to GND; internal pull-up, no external parts (§8.1) |
 
 Deliberately untouched: GPIO0/2/5/12/15 (strapping), 6–11 (flash), 1/3
 (UART0), 4 (TRM discrepancy), 35–39 (spare input-only, available for future
@@ -504,9 +505,7 @@ Served from LittleFS at `/`. Single page, ES modules, no frameworks:
 - **Config store**: NVS via `Preferences`; namespaces: `config` (system),
   `rules` (blob), `wifi` (credentials). Defaults per §5; corrupt config →
   factory defaults + logged warning.
-- **WiFi**: STA with stored credentials; if association fails (timeout or
-  no AP), fall back to SoftAP `firewatch-<mac-suffix>` for provisioning;
-  mDNS `firewatch.local`; optional static IP.
+- **WiFi**: never hardcoded; provisioned at runtime per §8.1.
 - **Time**: SNTP when WiFi is up; wall-clock timestamps in JSON/webhooks;
   uptime circular counter is the stream-time base.
 - **Auth**: optional bearer token for `/api/*` and WS (default: none —
@@ -515,6 +514,47 @@ Served from LittleFS at `/`. Single page, ES modules, no frameworks:
   trusted segment or set a token. Webhook HMAC signing is roadmap (v1.1).
 - **Partitions**: custom `partitions.csv` — single factory app + LittleFS
   storage. OTA is roadmap.
+
+### 8.1 WiFi provisioning and factory reset
+
+Credentials are never hardcoded in firmware. Three paths, all converging on
+NVS:
+
+1. **First boot / no credentials → captive-portal provisioning.** The device
+   opens an open SoftAP `firewatch-<mac-suffix>` (2.4 GHz only — the classic
+   ESP32 has no 5 GHz radio). Captive-portal detection is served natively:
+   Android (`/generate_204`), Apple (`/hotspot-detect.html`), and MS
+   (`/connecttest.txt`) probes redirect to the setup page; in portal mode
+   every HTTP request 302s to it as a fallback (manual address:
+   `http://192.168.4.1`). The setup page (vanilla JS, same asset set)
+   collects SSID + password (free text, so hidden networks work) and the
+   device attempts association with a timeout, reporting success/failure live
+   on the page before rebooting into STA mode. mDNS advertises
+   `firewatch.local` on both interfaces.
+2. **Association failure at boot → auto-fallback to the same portal.** The
+   self-healing path for network changes: credentials exist but the network
+   is gone/changed → the device offers the portal again on next boot, no
+   user intervention, no serial console.
+3. **Hardware button on GPIO13** (regular GPIO — not strapping, not flash,
+   not UART0; internal pull-up, button to GND, zero external parts; software
+   debounce via GPIO ISR + `esp_timer` hold measurement):
+   - hold ≥ 3 s → **WiFi reset**: clears stored credentials only, reboots
+     into portal mode. Rules and other settings survive — the "reuse after
+     network change" path.
+   - hold ≥ 10 s → **full factory reset**: wipes all NVS namespaces →
+     defaults, reboots into portal mode (fresh deployment / hand-over).
+
+   The button is the guaranteed recovery path even if the auth token is
+   forgotten or the network is unreachable. (The board's onboard BOOT/GPIO0
+   button remains available as forced download mode for recovery flashing —
+   holding it at power-on intentionally enters UART download boot per §2.3.)
+
+Software equivalents (token-protected when auth is enabled): `PUT /api/config`
+accepts new WiFi credentials with apply-with-revert (on association failure
+the old credentials are restored and the error reported), and
+`POST /api/config/factory-reset` mirrors the 10 s button action. The portal
+network is open by design — provisioning requires physical proximity — and
+disappears the moment provisioning succeeds.
 
 ---
 

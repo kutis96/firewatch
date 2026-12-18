@@ -30,6 +30,7 @@ anybody?) and remotely shut them down before they catch fire.
 | Waveshare Thermal Camera Module (44°) | 80×62 LWIR, SPI/I²C, up to 25 fps |
 | 10 kΩ resistor | pull-up on `nRESET` (keeps camera out of reset while ESP32 boots) |
 | 2× 4.7 kΩ resistors | I²C pull-ups, if your camera HAT lacks them |
+| Tactile button | factory reset / WiFi re-provisioning (GPIO13 → GND, internal pull-up — no external parts needed) |
 | USB-serial adapter | if your board has no native USB |
 
 ### Wiring
@@ -46,12 +47,20 @@ boot-safety analysis.
 | SS   | GPIO21 | | SCL | GPIO33 (+4.7 k pull-up) |
 | VCC  | 3V3 | | GND | GND |
 
+WiFi credentials are never hardcoded: on first boot (or after a network
+change, or holding the GPIO13 button for 3 s) the device opens an open access
+point `firewatch-<suffix>` whose captive portal pops up on your phone to
+collect credentials — see [DESIGN.md §8.1](DESIGN.md).
+
 ## Quickstart
 
 ```bash
 # build & flash (PlatformIO)
 pio run -t upload
 pio run -t uploadfs        # web UI assets → LittleFS
+
+# first boot: join the "firewatch-xxxx" AP — the setup page pops up
+# (or browse http://192.168.4.1) and enter your WiFi credentials
 
 # open the monitor
 # → http://firewatch.local  (or the board's IP from the serial log)

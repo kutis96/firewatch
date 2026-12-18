@@ -1,0 +1,566 @@
+# FireWatch — Design Document
+
+Status: v1 design frozen for scaffolding · 2026-12-18
+License: MIT (see [LICENSE](LICENSE))
+
+FireWatch is an ESP32-based thermal camera monitor. The device serves its own web
+UI, REST API, and live video stream; it watches thermal frames against
+configurable rules with hysteresis, and fires webhooks when thresholds are
+crossed. The primary use case is unattended monitoring of equipment that may
+overheat — e.g. GPU server power connectors — and triggering remote shutdown
+via webhook before damage occurs.
+
+---
+
+## 1. Overview
+
+### 1.1 Goals (v1)
+
+- Stream live thermal video from a Waveshare thermal camera module to a
+  self-hosted browser UI at the sensor's maximum frame rate, with frame drops
+  handled gracefully (realtimeness over completeness).
+- Expose an async, non-blocking REST API for the latest snapshot (stats and
+  optional full frame data).
+- Configurable thermal rules (threshold + hysteresis + dwell + cooldown) that
+  fire webhooks (URL, HTTP method, optional payload template — all editable
+  from the UI) on alarm and optional resolve events.
+- A pluggable camera backend abstraction so future sensors (MLX90640/42, …)
+  can be added without touching the pipeline, UI, or rule engine.
+- Run entirely on-device: the ESP32 hosts web server, API, WebSocket stream,
+  RTOS tasks, and storage. No external server required.
+
+### 1.2 Non-goals (v1)
+
+- MLX90640/MLX90642 backends (the interface accommodates them; v1.1).
+- Frame recording to SD/flash (history is a RAM ring buffer only).
+- Multi-camera aggregation, cloud services, TLS everywhere, OTA updates
+  (all roadmap material).
+- Rate-of-rise (`°C/s`) metric — designed for, implemented in v1.1.
+
+### 1.3 Core invariants
+
+1. **Canonical temperature representation**: `uint16`, units of **0.1 K**
+   (i.e. raw = Kelvin × 10). Every stage converts sensor-specific units into
+   this canonical form exactly once, at the backend boundary. Everything
+   downstream — rule evaluation, wire payload, JSON API — uses canonical
+   values. Display units (°C default, K, °F) are a pure presentation concern,
+   applied client-side.
+2. **All wire sequence fields are circular counters** (§4.3). Never compared
+   with `>`/`<`; only by unsigned difference.
+3. **No request handler ever touches the camera.** All async paths communicate
+   through the latest-frame slot and queues.
+4. **The UI never hardcodes sensor geometry or scaling.** Width/height travel
+   in every frame header; scaling is pre-baked into the canonical form by the
+   backend.
+
+---
+
+## 2. Hardware
+
+### 2.1 Thermal sensor: Waveshare Thermal Camera Module (44°)
+
+The "44° variant" (standard-FOV version) is a long-wave IR microbolometer /
+thermopile hybrid module. Facts verified against the
+[Waveshare wiki](https://www.waveshare.com/wiki/Thermal-Camera-Module) and
+its demo package (`Thermal_Camera_Hat.zip`, driver `senxor/mi48.py` — the
+sensor is a **Meridian Innovation MI48xx**, "SenXor"):
+
+| Property | Value |
+|---|---|
+| Array | 80 (H) × 62 (V) pixels |
+| Spectral range | 8–14 µm (LWIR) |
+| FOV (44° variant) | 55°(D) × 44°(H) × 35°(V); wide-angle variant is 143°/90°/66° |
+| Frame rate | up to 25 FPS (register-controlled divisor) |
+| NETD | 150 mK RMS @ 1 Hz refresh |
+| Target range | −20 °C … 400 °C, accuracy ±2 °C |
+| Shutter | shutterless, continuous streaming |
+| Control | I²C (default addr 0x40, optional 0x41 via 0 R resistor) |
+| Data out | SPI slave, mode 0, MSB-first, 16-bit words; `D_READY` strobe; `nRESET` |
+| Power | 3.3 V or 5 V, ~20 mA @ 5 V |
+| Size | 45 × 22 mm |
+
+**Data format.** SPI emits `uint16` words where `T_K = raw / 10` — i.e.
+raw is *Kelvin × 10*, exactly our canonical form (§1.3). Depending on board
+variant the SPI stream may be prefixed by an 8-word frame header
+(`FRCNT, SXVDD, SXTA, TIME×2, MAXV, MINV, CRC`), CRC being
+CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflect, xorout 0). The
+driver auto-detects header presence (I²C `EVK_TEST` register / `MODE`
+`NO_HEADER` bit) and validates via the frame counter and CRC.
+
+**Relevant MI48 registers** (from the demo driver): `SENXOR_POWERUP`,
+`FRAME_MODE` (0xB1, continuous stream), `FRAME_RATE` (0xB4 — a *divisor*:
+actual fps ≈ 25.5 / divisor), `STATUS` (0xB6, incl. `READOUT_TOO_SLOW`,
+`DATA_READY`, `CAPTURE_ERROR`, `SXIF_ERROR`, `BOOTING_UP` flags),
+`SENS_FACTOR` (0xC2), `EMISSIVITY` (0xCA), `OFFSET_CORR` (0xCB),
+filter controls (0xD0–0xD3).
+
+**Open bring-up items** (verify against real hardware):
+- Maximum reliable SPI clock (start conservative, raise).
+- Pixel raster order on the wire (assume row-major 80×62; verify).
+- Header presence and I²C pull-ups on the retail HAT.
+- `D_READY` behavior at module power-on (drives our pull-down decision).
+
+### 2.2 MCU: ESP32-WROOM-32
+
+Dual-core Xtensa LX6 @ 240 MHz, 520 KB SRAM, **no PSRAM** (that's the WROVER
+variant). The WROOM-32 datasheet is stamped NRND (successor: WROOM-32-E);
+not a blocker. Memory budget without PSRAM:
+
+- Frame buffers: 2 × 9,920 B (double buffer) + stats — trivial.
+- WS broadcast + HTTP server + TLS (if enabled): fits comfortably; keep
+  WebSocket send windows small and drop for slow clients by design.
+
+### 2.3 Strapping pins and boot safety (verified against primary sources)
+
+Sources: [ESP32 Series Datasheet v5.3](https://www.espressif.com/sites/default/files/documentation/esp32_datasheet_en.pdf)
+§3 "Boot Configurations" (Tables 3-1…3-4);
+[ESP32-WROOM-32 Datasheet v3.8](https://www.espressif.com/sites/default/files/documentation/esp32-wroom-32_datasheet_en.pdf)
+Tables 2–3;
+[ESP32 TRM v5.9](https://www.espressif.com/sites/default/files/documentation/esp32_technical_reference_manual_en.pdf)
+ch. 6 (IO MUX / GPIO matrix).
+
+There are **five strapping GPIOs**: GPIO0, GPIO2, GPIO5, GPIO12 (MTDI),
+GPIO15 (MTDO). Reset defaults come from internal weak pulls:
+
+| Pin | Default | Controls | Footgun |
+|---|---|---|---|
+| GPIO0 | pull-up → 1 | Boot mode: `GPIO0=1` → SPI boot; `GPIO0=0 ∧ GPIO2=0` → UART/SDIO download boot | Anything external pulling it low at reset forces download mode |
+| GPIO2 | pull-down → 0 | Same boot-mode pair | Benign if left alone |
+| GPIO12 (MTDI) | pull-down → 0 | VDD_SDIO internal LDO voltage: high at boot = 1.8 V rail | Never let anything drive it high during sampling |
+| GPIO15 (MTDO) | pull-up → 1 | U0TXD boot-log printing (low = disabled) + SDIO-slave edge timing with GPIO5 | Low disables console at boot |
+| GPIO5 | pull-up → 1 | SDIO-slave timing only | Harmless; avoided anyway |
+
+Sampling happens in a **t_H ≥ 1 ms hold window after EN rises** — i.e. while
+the camera module's rail is also coming up. **Cardinal wiring rule: no camera
+signal touches a strapping pin.** Then boot behavior is fully determined by
+the board and immune to whatever the camera does at power-on.
+
+Other verified constraints:
+
+- **GPIO6–GPIO11**: wired to the in-module SPI flash on WROOM-32 — off-limits.
+- **GPIO1/GPIO3**: UART0 — boot log + flashing. Keep on the USB-serial path.
+- **GPIO34–GPIO39**: input-only; no output driver, no internal pulls (TRM
+  ch. 6). The TRM interrupt-status register map (`GPIO_STATUS1`,
+  `GPIO_PINn_INT_ENA/_TYPE`) covers the 32–39 range, so edge interrupts on
+  these pins should work; the capture task still gets a polling fallback
+  (25 Hz polling is free).
+- **GPIO4 discrepancy**: the TRM's `GPIO_STRAP_REG` description lists six
+  bits (`MTDI, GPIO0, GPIO2, GPIO4, MTDO, GPIO5`), while both datasheets
+  consistently say five strapping pins and never list GPIO4. Could not reach
+  the errata sheet to resolve. **We simply don't use GPIO4** — zero-cost
+  insurance given the pin surplus.
+
+### 2.4 Wiring table (ESP32-WROOM-32 dev board ↔ Waveshare module)
+
+Every camera signal lands on a pin that is not strapping, not flash-connected,
+not UART0:
+
+| Waveshare module pin | Direction (ESP32 view) | GPIO | Notes |
+|---|---|---|---|
+| VCC (3.3 V/5 V) | power | dev board **3V3** | ~20 mA; keeps all logic at 3.3 V — no level shifting |
+| GND | — | GND | common ground |
+| CLK | out | **GPIO18** | clean; also VSPI SCK default |
+| MISO | in (camera drives) | **GPIO19** | clean; VSPI MISO default |
+| MOSI | out (drive low) | **GPIO23** | connect anyway — don't float a CMOS input |
+| SS (CS) | out | **GPIO21** | clean (the "natural" CS, GPIO5, is strapping — avoided) |
+| D_READY | in | **GPIO34** | input-only: can't be misconfigured as output; camera drives it, so no pull needed. Optional 100 k pull-down if ESP32 may run without camera powered |
+| nRESET | out | **GPIO25** | ESP32 GPIOs are Hi-Z at power-on → **external 10 k pull-up to 3V3** keeps the module out of reset during ESP32 boot; firmware pulses low deliberately at init |
+| SDA | bidirectional | **GPIO32** | add **4.7 k pull-ups to 3V3** unless the HAT has them (wiki mentions none; ESP32 internal ~45 k pulls are weak for 400 kHz) |
+| SCL | bidirectional | **GPIO33** | ditto; module I²C addr defaults to 0x40 |
+
+Deliberately untouched: GPIO0/2/5/12/15 (strapping), 6–11 (flash), 1/3
+(UART0), 4 (TRM discrepancy), 35–39 (spare input-only, available for future
+add-ons such as fan tach or door switches).
+
+EN/CHIP_PU must never float (dev boards provide a pull-up + button).
+
+---
+
+## 3. Firmware architecture
+
+### 3.1 Toolchain
+
+- PlatformIO, `platform = espressif32`, `board = esp32dev`,
+  `framework = espidf` (ESP-IDF 5.x), C11.
+- Components: `esp_http_server` (REST), `esp_websocket_server` (WS),
+  `Preferences` (NVS config), native SPI/I²C drivers, `esp_timer`,
+  LittleFS (`esp_littlefs`) for UI assets, mDNS, SNTP.
+- Source files carry `// SPDX-License-Identifier: MIT` headers.
+
+### 3.2 Task model
+
+```
+ D_READY (GPIO ISR) ──► camera_capture_task          [core 1, high prio]
+ I²C (cfg)      ◄──      · SPI master burst-reads frame
+                          · header auto-detect, CRC check
+                          · frame counter, stats
+                                │
+                                ▼  double buffer + generation counter
+                          ┌─────────────────────────────┐
+                          │ FrameHub (latest-frame slot)│
+                          └───┬──────────┬─────────┬────┘
+                              ▼          ▼         ▼
+                     ws_broadcaster   snapshot   rule_engine_task
+                     (drops for slow   _store     (timer-driven,
+                      clients)          (stats +   configurable
+                                        history     cadence)
+                                        ring)          │ alarm/resolve
+                                                      ▼
+                                              webhook_queue (bounded)
+                                                      ▼
+                                              webhook_worker_task
+                                              (retry/backoff, never blocks)
+      esp_http_server tasks (REST + WS accept) run independently;
+      no request path ever touches the camera or blocks a producer.
+```
+
+- **camera_capture_task**: waits on a GPIO ISR notification (edge on D_READY),
+  with a polling fallback timer. Reads the full frame via SPI burst, validates
+  (header FRCNT monotonicity, CRC-16/CCITT-FALSE when present), computes
+  ROI-relevant stats, publishes to FrameHub. Supervises the sensor: CRC-error
+  storms, D_READY stalls, and `READOUT_TOO_SLOW`/`CAPTURE_ERROR` status flags
+  trigger a graceful re-init sequence before considering a full reboot.
+- **FrameHub**: double-buffered latest-frame slot with a generation counter
+  (seqlock-style). Writers publish by swapping the active buffer and bumping
+  the generation; readers retry on torn reads. Allocation-free, no mutex
+  contention in the hot path. "Latest wins" is the backpressure policy: slow
+  consumers simply see fewer frames.
+- **ws_broadcaster_task**: sends envelope+payload to all connected WS
+  clients; per-client send failures drop that client's frame (never blocks
+  others). Optional server-side fps cap independent of sensor rate.
+- **snapshot_store**: latest frame + metadata; history ring buffer (per rule
+  evaluation tick: max/mean of full frame) powering the UI sparkline and
+  `GET /api/history`.
+- **rule_engine_task**: evaluates rules at the configured cadence (§5.3).
+- **webhook_worker_task**: bounded queue, retry with exponential backoff,
+  per-rule last-error tracking, event log ring buffer.
+- Task WDT enabled on all blocking tasks; reset cause logged to the event log.
+
+### 3.3 Camera backend abstraction
+
+Device-agnostic by construction; the canonical form (§1.3) is the contract:
+
+```c
+typedef struct {
+    const char *name;            // "mi48", "mlx90640", ...
+    uint16_t width, height;
+    float max_fps;
+    camera_source_t source;      // PUSH (D_READY-driven) or POLLED
+} camera_caps_t;
+
+typedef struct camera_backend {
+    esp_err_t (*init)(const backend_cfg_t *cfg);
+    esp_err_t (*set_fps)(float fps);            // best effort; report actual
+    esp_err_t (*read_frame)(uint16_t *kelvin_x10, uint32_t timeout_ms);
+    esp_err_t (*set_emissivity)(float e);       // optional, may be NULL
+    esp_err_t (*deinit)(void);
+    const camera_caps_t *caps;
+} camera_backend_t;
+```
+
+- A registry + factory selects the backend (Kconfig build flag or NVS setting).
+- **Scaling is pre-baked inside each backend**: MI48 raw is already K×10; a
+  future MLX90640 backend would apply its object-temperature formula and
+  normalize to the same canonical `uint16` K×10. The pipeline, rule engine,
+  wire protocol, and UI never learn which sensor is attached.
+- Two acquisition styles are supported: PUSH (MI48: D_READY interrupt → SPI
+  burst) and POLLED (MLX90640-style: I²C, no strobe; capture task runs on a
+  timer). FrameHub and everything downstream are identical for both.
+- `GET /api/cameras` exposes caps; the UI sizes its canvas from them.
+
+### 3.4 MI48 backend specifics
+
+- I²C init sequence mirroring the Waveshare/pysenxor demo: power-up,
+  continuous frame mode (`FRAME_MODE`), frame-rate divisor register,
+  emissivity/offset per config.
+- SPI master, mode 0; read frames as a byte stream and combine MSB-first
+  `uint16` pairs in software (portable across ESP-IDF transfer widths; the
+  module's word framing is a master-side convention).
+- Header auto-detect + CRC validation per §2.1; `flags.crc_error` on the wire
+  reflects it.
+- Frame rate: `set_fps(f)` maps to divisor `round(25.5 / f)`; actual fps is
+  reported back via `/api/status`.
+- Error states (`READOUT_TOO_SLOW`, `CAPTURE_ERROR`, `SXIF_ERROR`,
+  `BOOTING_UP`) feed the capture task's recovery state machine.
+
+---
+
+## 4. Data model and wire protocol
+
+### 4.1 Canonical temperature representation
+
+`uint16`, units of 0.1 K (Kelvin × 10). Range 0…6553.5 K covers −273.15 °C
+and far beyond the sensor's target range. Thresholds entered by users are
+converted to canonical form **once, at save time**; all comparisons happen in
+canonical form. Display units (°C default / K / °F) are applied client-side
+only. JSON carries canonical integers; wall-clock time appears in JSON as
+epoch (number) — JSON numbers have no 16-bit squeeze, so unbounded values
+live there, never in the binary header.
+
+### 4.2 Frame envelope (WS binary, little-endian, no padding)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | u16 | `magic` = 0x4657 ("WF") | |
+| 2 | u16 | `proto_version` = 1 | format versioning; bump on any change |
+| 4 | u16 | `width` | travels with every frame |
+| 6 | u16 | `height` | travels with every frame |
+| 8 | u16 | `frame_index` | **circular** (§4.3) |
+| 10 | u32 | `timestamp_ms` | device uptime since boot, **circular** |
+| 14 | u16 | `max_raw` | canonical stats over full frame |
+| 16 | u16 | `min_raw` | |
+| 18 | u16 | `mean_raw` | |
+| 20 | u8 | `flags` | bit0: sensor header CRC error; bits1–7 reserved |
+| 21 | u8 | reserved (0) | |
+| 22 | u16 | reserved (0) | header rounds to 24 B |
+| 24 | u16 × (width·height) | payload, raw canonical counts | row-major |
+
+No `scale`/`offset` fields: scaling is pre-baked into the canonical form by
+the backend (§1.3), so the protocol fixes it — 100 mK per count, zero offset.
+`proto_version` exists for future changes. Header overhead: 24 B/frame ≈
+600 B/s at 25 fps — negligible against the 9,920 B payload.
+
+No payload CRC in v1 (short internal wiring; stats allow sanity checks);
+the sensor's own header CRC is surfaced via `flags`.
+
+### 4.3 Circular counter rules (protocol invariant)
+
+1. All wire sequence/timestamp fields are unsigned modular counters.
+2. "A newer than B" ⇔ `diff = (A − B) mod 2^N` lies in `(0, 2^(N−1))`.
+   Never use `>`/`<` on these values.
+3. C: `uint16_t diff = (uint16_t)(curr - prev);` — wraps for free.
+4. JS: `const diff = (curr - prev) & 0xFFFF;` (u16) / `(curr - prev) >>> 0`
+   (u32).
+5. Gap accounting: `diff − 1` frames dropped between consecutive received
+   frames; `diff == 0` = duplicate.
+6. `diff ≥ 2^(N−1)` is the **discontinuity** signal (half-range stall or
+   device reboot): UI resets drop accounting and confirms via `/api/status`
+   (uptime, total frames — unbounded JSON numbers).
+
+Chosen widths: `frame_index` u16 (wraps ~43.7 min at 25 fps; half-range
+ambiguity window ~21.8 min — in practice only a reboot exceeds it, which is
+exactly what we want flagged). `timestamp_ms` u32 uptime (wraps ~49.7 days),
+same rules. The UI uses the circular uptime purely for stream timing and its
+own `performance.now()` for user-facing time; the two bases never mix.
+
+### 4.4 WebSocket
+
+- `GET /ws/live` → binary frames per §4.2, broadcast to all clients.
+- Latest-wins per client: a slow client's pending frame is replaced, never
+  queued unboundedly.
+- Optional server-side throttle (config) independent of sensor fps.
+- Auth (when enabled): token via `?token=` query param or
+  `Sec-WebSocket-Protocol` (browsers cannot set WS headers).
+
+### 4.5 REST API
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/api/snapshot` | GET | latest frame stats + meta; `?full=1` appends the full canonical matrix; `?grid=WxH` downsampled matrix |
+| `/api/status` | GET | uptime, heap, WiFi RSSI, fps target/actual, frames rx/dropped, CRC errors, rule states, reset cause |
+| `/api/history` | GET | ring-buffer history (metric, limit) for sparklines |
+| `/api/rules` | GET/POST | list / create rules |
+| `/api/rules/:id` | GET/PUT/DELETE | read / replace / remove a rule |
+| `/api/rules/:id/test` | POST | fire a synthetic test event to the rule's webhook |
+| `/api/config` | GET/PUT | fps, check cadence, emissivity, offset corr, units (presentation hint), WiFi, token, hostname |
+| `/api/cameras` | GET | active backend caps (drives UI canvas sizing) |
+| `/api/events` | GET | webhook event log ring buffer |
+| `/` | GET | UI (LittleFS) |
+
+All `/api/*` and WS require `Authorization: Bearer <token>` when a token is
+configured (default: none, LAN-first — see §8).
+
+---
+
+## 5. Rule engine
+
+### 5.1 Rule model (NVS-persisted, JSON)
+
+```jsonc
+{
+  "id": "gpu-connector",          // stable slug, used in URLs
+  "name": "GPU connector max temp",
+  "enabled": true,
+  "metric": "max",                 // v1: "max" | "mean" over ROI; "rise" in v1.1
+  "roi": { "x": 0, "y": 0, "w": 1, "h": 1 },   // normalized 0..1 → resolution-independent
+  "threshold_hi": 85.0,            // °C as entered by user; stored canonical at save time
+  "threshold_lo": 80.0,            // hysteresis low bound (default band: 5 K)
+  "dwell_ms": 500,                 // must exceed hi for this long before firing
+  "cooldown_ms": 60000,            // min interval between repeated ALARM firings
+  "fire_on_resolve": true,         // send RESOLVE webhook when dropping ≤ lo
+  "webhook": {
+    "url": "http://host/api/shutdown",
+    "method": "POST",              // GET|POST|PUT|PATCH|DELETE|HEAD
+    "body_template": "{\"temp\": {{value}} ...}",  // optional; empty = default schema
+    "headers": { "Authorization": "Bearer …" }      // optional
+  }
+}
+```
+
+ROI in **normalized coordinates** so rules survive backend/sensor swaps and
+any resolution change.
+
+### 5.2 State machine (per rule)
+
+```
+        temp ≥ threshold_hi sustained dwell_ms
+NORMAL ───────────────────────────────────────► ALARM
+   ▲                                             │ fire webhook(s),
+   │        temp ≤ threshold_lo                    │ start cooldown
+   └───────────────────────────────────────────────┘
+        (fire RESOLVE webhook if fire_on_resolve)
+```
+
+- **Hysteresis**: two thresholds (Schmitt pattern) — no flapping at the edge.
+- **Dwell**: filters single-frame glitches.
+- **Cooldown**: bounds repeated ALARM notifications while hot.
+- **Resolve**: optional all-clear notification (lets a shutdown controller
+  know when it is safe to power back on).
+
+### 5.3 Evaluation cadence
+
+Global config: `check_interval_ms` (default 500) and/or
+`check_every_frames` (default 0 = timer-only). Whichever is configured wins;
+both may be set (earlier trigger fires). The evaluator reads a consistent
+snapshot of the current frame + ROI statistics — it never blocks the capture
+path. ROI max/mean over ≤ 4,960 pixels is trivial compute.
+
+### 5.4 Persistence and validation
+
+Rules stored as a JSON blob in NVS (namespace `rules`), validated on load
+(and on every API write): sane threshold ordering (lo < hi), dwell/cooldown
+bounds, URL scheme http/https, template placeholder syntax. Corrupt NVS →
+fall back to defaults and log.
+
+---
+
+## 6. Webhooks
+
+### 6.1 Configurable from the UI
+
+Per rule: **URL, HTTP method, optional body payload template, optional
+headers** — all edited in the rule editor UI, plus a "Test" button that fires
+a synthetic `test` event. Multiple rules → multiple destinations; per-rule
+single destination in v1 (fan-out is a roadmap item).
+
+### 6.2 Body templates
+
+A template is text with `{{placeholder}}` substitution (default body when
+none is given: the standard JSON schema below). Placeholders:
+
+| Placeholder | Meaning |
+|---|---|
+| `{{device_id}}` | stable device id (default: MAC-derived, configurable) |
+| `{{rule_id}}`, `{{rule_name}}` | rule identity |
+| `{{event}}` | `alarm` \| `resolve` \| `test` |
+| `{{state}}`, `{{prev_state}}` | NORMAL/ALARM transition context |
+| `{{metric}}`, `{{value}}` | metric name and observed canonical value (rendered in the configured display unit for human-facing templates; raw canonical in the default schema) |
+| `{{threshold_hi}}`, `{{threshold_lo}}` | rule thresholds |
+| `{{max}}`, `{{min}}`, `{{mean}}` | full-frame canonical stats |
+| `{{frame_index}}`, `{{ts_uptime}}`, `{{ts_epoch}}` | frame/wall-clock context |
+| `{{roi}}` | normalized ROI as entered |
+
+GET/HEAD send no body (embed query parameters in the URL itself). Templates
+are escaped per content type; unknown placeholders render empty and are
+rejected at validation time.
+
+### 6.3 Delivery
+
+- Bounded per-rule queue (default depth 4, drop-oldest with overflow counter
+  exposed in `/api/status`).
+- Retry with exponential backoff (default 3 attempts: 1 s, 5 s, 30 s),
+  connect/read timeouts (5 s / 10 s).
+- `https://` supported via esp-tls (heap cost noted; HTTP recommended on LAN).
+- Every attempt (success and failure) appends to the in-RAM event log ring
+  (64 entries), exposed via `/api/events` and shown in the UI.
+
+---
+
+## 7. Web UI (vanilla JS, no build step)
+
+Served from LittleFS at `/`. Single page, ES modules, no frameworks:
+
+- **Live view**: WS binary → `Int16Array` view over the frame → palette LUT
+  (256 entries × RGB; ironbow default, plus grayscale/rainbow/arctic presets)
+  → offscreen canvas at sensor resolution (dims read from the frame header)
+  → `drawImage` upscale to display size (nearest-neighbor toggle for honest
+  pixel view). Auto range (frame min/max) or fixed range per config.
+- **Overlays**: hover crosshair with temperature readout (display unit),
+  drag-select ROI that writes into a new/edit rule, max/min markers.
+- **Stats panel**: max/mean/min, actual fps, drop counter (circular-counter
+  math per §4.3), sparkline of metric history (`/api/history`).
+- **Rules editor**: form per §5.1 incl. webhook URL/method/body/headers and
+  Test button.
+- **Config panel**: fps, check cadence, emissivity/offset, units (°C/K/°F —
+  presentation only), WiFi STA credentials, optional auth token, hostname.
+- **Event log**: recent webhook firings with state.
+- Everything degrades gracefully: a backgrounded tab simply stops consuming;
+  latest-wins handles it server-side.
+
+---
+
+## 8. Configuration, network, security
+
+- **Config store**: NVS via `Preferences`; namespaces: `config` (system),
+  `rules` (blob), `wifi` (credentials). Defaults per §5; corrupt config →
+  factory defaults + logged warning.
+- **WiFi**: STA with stored credentials; if association fails (timeout or
+  no AP), fall back to SoftAP `firewatch-<mac-suffix>` for provisioning;
+  mDNS `firewatch.local`; optional static IP.
+- **Time**: SNTP when WiFi is up; wall-clock timestamps in JSON/webhooks;
+  uptime circular counter is the stream-time base.
+- **Auth**: optional bearer token for `/api/*` and WS (default: none —
+  LAN-first). Threat model note: an unauthenticated LAN client can read
+  snapshots and (via rules) trigger shutdown webhooks; keep the device on a
+  trusted segment or set a token. Webhook HMAC signing is roadmap (v1.1).
+- **Partitions**: custom `partitions.csv` — single factory app + LittleFS
+  storage. OTA is roadmap.
+
+---
+
+## 9. Repository layout
+
+```
+firewatch/
+├── LICENSE              # MIT
+├── README.md            # overview, wiring, quickstart
+├── DESIGN.md            # this document
+├── .gitignore
+├── firmware/            # PlatformIO project (espidf, C11)
+│   ├── platformio.ini
+│   ├── partitions.csv
+│   ├── sdkconfig.defaults
+│   ├── src/
+│   │   ├── main.c
+│   │   ├── camera/      # backend_i.h, backend_mi48.c, backend_registry.c
+│   │   ├── core/        # framehub, snapshot_store, rules, webhooks
+│   │   ├── web/         # http server, ws, REST handlers, JSON
+│   │   └── config/      # NVS schema, defaults, validation
+│   └── data/            # web UI assets (LittleFS image)
+└── docs/                # supplementary docs (bring-up notes, etc.)
+```
+
+---
+
+## 10. Roadmap (v1.1+)
+
+- MLX90640/MLX90642 backend (exercises the POLLED source path).
+- Rate-of-rise metric (`°C/s`) — likely the stronger early-warning signal for
+  connector failures.
+- Webhook HMAC signing; multi-destination fan-out per rule.
+- Frame recording to SD (80×62 @ 25 fps ≈ 250 KB/s — feasible).
+- OTA updates; HTTPS-first deployment; CI (build firmware + lint UI).
+- Multi-camera aggregation on a host server (the WS/JSON protocol is designed
+  to be forwarded as-is).
+
+---
+
+## 11. References
+
+- Waveshare wiki: https://www.waveshare.com/wiki/Thermal-Camera-Module
+- Waveshare demo package: https://files.waveshare.com/wiki/Thermal_Camera_Module/Thermal_Camera_Hat.zip
+  (pysenxor / MI48 driver — protocol source of truth for the bring-up)
+- ESP32 Series Datasheet v5.3: https://www.espressif.com/sites/default/files/documentation/esp32_datasheet_en.pdf
+- ESP32-WROOM-32 Datasheet v3.8: https://www.espressif.com/sites/default/files/documentation/esp32-wroom-32_datasheet_en.pdf
+- ESP32 TRM v5.9: https://www.espressif.com/sites/default/files/documentation/esp32_technical_reference_manual_en.pdf
+- ESP-IDF: esp_http_server, esp_websocket_server, esp_littlefs, NVS, mDNS, SNTP

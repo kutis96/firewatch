@@ -47,10 +47,17 @@ boot-safety analysis.
 | SS   | GPIO21 | | SCL | GPIO33 (+4.7 k pull-up) |
 | VCC  | 3V3 | | GND | GND |
 
-WiFi credentials are never hardcoded: on first boot (or after a network
-change, or holding the GPIO13 button for 3 s) the device opens an open access
-point `firewatch-<suffix>` whose captive portal pops up on your phone to
-collect credentials — see [DESIGN.md §8.1](DESIGN.md).
+WiFi credentials are never hardcoded, and the device never changes network
+mode on its own. First boot opens an open access point `firewatch-xxxx` —
+the setup page pops up on your phone (or browse `http://192.168.4.1`).
+After a router change, hold the GPIO13 button for 3 s to re-provision
+(10 s = full factory reset).
+
+Status LED: **solid on** = connected and working; **angry 5 Hz blink** =
+WiFi connection error (retrying; re-provision with the button); **slow
+0.5 Hz blink** = self-hosted AP mode — which is also a first-class mode
+for portable, router-free streaming. See
+[DESIGN.md §8.1–8.2](DESIGN.md).
 
 ## Quickstart
 

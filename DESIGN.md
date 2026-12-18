@@ -505,7 +505,9 @@ Served from LittleFS at `/`. Single page, ES modules, no frameworks:
 - **Config store**: NVS via `Preferences`; namespaces: `config` (system),
   `rules` (blob), `wifi` (credentials). Defaults per §5; corrupt config →
   factory defaults + logged warning.
-- **WiFi**: never hardcoded; provisioned at runtime per §8.1.
+- **WiFi**: never hardcoded; explicitly provisioned per §8.1. Network mode
+  (STA vs. self-hosted AP) is a user-selected, persistent state; status
+  indicated per §8.2.
 - **Time**: SNTP when WiFi is up; wall-clock timestamps in JSON/webhooks;
   uptime circular counter is the stream-time base.
 - **Auth**: optional bearer token for `/api/*` and WS (default: none —
@@ -515,46 +517,71 @@ Served from LittleFS at `/`. Single page, ES modules, no frameworks:
 - **Partitions**: custom `partitions.csv` — single factory app + LittleFS
   storage. OTA is roadmap.
 
-### 8.1 WiFi provisioning and factory reset
+### 8.1 WiFi provisioning and network modes
 
-Credentials are never hardcoded in firmware. Three paths, all converging on
-NVS:
+Credentials are never hardcoded in firmware, and **the device never changes
+network mode on its own** — every transition is a deliberate act (button,
+UI, or API). Power can drop on the router and the device alike, and the
+ESP32 may wake faster than the AP; an automatic "no AP → portal" rule would
+misfire on every cold boot and mask genuine misconfiguration. All paths
+converge on NVS:
 
-1. **First boot / no credentials → captive-portal provisioning.** The device
-   opens an open SoftAP `firewatch-<mac-suffix>` (2.4 GHz only — the classic
-   ESP32 has no 5 GHz radio). Captive-portal detection is served natively:
-   Android (`/generate_204`), Apple (`/hotspot-detect.html`), and MS
-   (`/connecttest.txt`) probes redirect to the setup page; in portal mode
-   every HTTP request 302s to it as a fallback (manual address:
-   `http://192.168.4.1`). The setup page (vanilla JS, same asset set)
-   collects SSID + password (free text, so hidden networks work) and the
-   device attempts association with a timeout, reporting success/failure live
-   on the page before rebooting into STA mode. mDNS advertises
-   `firewatch.local` on both interfaces.
-2. **Association failure at boot → auto-fallback to the same portal.** The
-   self-healing path for network changes: credentials exist but the network
-   is gone/changed → the device offers the portal again on next boot, no
-   user intervention, no serial console.
-3. **Hardware button on GPIO13** (regular GPIO — not strapping, not flash,
-   not UART0; internal pull-up, button to GND, zero external parts; software
-   debounce via GPIO ISR + `esp_timer` hold measurement):
-   - hold ≥ 3 s → **WiFi reset**: clears stored credentials only, reboots
-     into portal mode. Rules and other settings survive — the "reuse after
+1. **First boot / no credentials → AP mode.** The device opens an open
+   SoftAP `firewatch-<mac-suffix>` (2.4 GHz only — the classic ESP32 has no
+   5 GHz radio). Captive-portal detection probes (Android `/generate_204`,
+   Apple `/hotspot-detect.html`, MS `/connecttest.txt`) resolve to the setup
+   UI; the manual address is `http://192.168.4.1`, or `firewatch.local`
+   via mDNS (advertised on both interfaces). The setup form collects SSID +
+   password (free text, so hidden networks work) and attempts association
+   with a timeout, reporting success/failure live before the device reboots
+   into STA mode.
+2. **Association failure in STA mode never changes mode.** The device keeps
+   retrying with exponential backoff and blinks angry (§8.2) until
+   explicitly re-provisioned. Re-provisioning is a physical act:
+   - **GPIO13 button, hold ≥ 3 s → WiFi reset**: clears stored credentials,
+     switches to AP mode. Rules and other settings survive — the "reuse after
      network change" path.
-   - hold ≥ 10 s → **full factory reset**: wipes all NVS namespaces →
-     defaults, reboots into portal mode (fresh deployment / hand-over).
+   - **GPIO13 button, hold ≥ 10 s → full factory reset**: wipes all NVS
+     namespaces → defaults, AP mode (fresh deployment / hand-over).
+   - Software equivalents (token-protected when auth is enabled):
+     `PUT /api/config` accepts new WiFi credentials with apply-with-revert
+     (on failure the old credentials are restored and the error reported),
+     and `POST /api/config/factory-reset` mirrors the 10 s action.
+3. **AP mode is a first-class, persistent operating mode**, not merely a
+   provisioning artifact: for portable deployments with no router around, the
+   device streams video and serves the full UI to anyone joined to its own
+   AP. The STA↔AP toggle lives in the UI's config page and the API; the
+   toggle preserves credentials. Note the practical SoftAP client limit — the
+   ESP32 comfortably serves a handful of heavy streaming clients.
 
-   The button is the guaranteed recovery path even if the auth token is
-   forgotten or the network is unreachable. (The board's onboard BOOT/GPIO0
-   button remains available as forced download mode for recovery flashing —
-   holding it at power-on intentionally enters UART download boot per §2.3.)
+The GPIO13 button is a regular GPIO (not strapping, not flash, not UART0;
+internal pull-up, button to GND, zero external parts; software debounce via
+GPIO ISR + `esp_timer` hold measurement) and is the guaranteed recovery path
+even if the auth token is forgotten or the network is unreachable. (The
+board's onboard BOOT/GPIO0 button remains available as forced download mode
+for recovery flashing — holding it at power-on intentionally enters UART
+download boot per §2.3.)
 
-Software equivalents (token-protected when auth is enabled): `PUT /api/config`
-accepts new WiFi credentials with apply-with-revert (on association failure
-the old credentials are restored and the error reported), and
-`POST /api/config/factory-reset` mirrors the 10 s button action. The portal
-network is open by design — provisioning requires physical proximity — and
-disappears the moment provisioning succeeds.
+The AP network is open by design — proximity is the authorization for
+provisioning, and portable use implies a direct physical tether. The API
+bearer token still guards `/api/*` and WS when configured, in any mode.
+
+### 8.2 Status LED
+
+Most ESP32 dev boards carry a user LED on GPIO2. The LED driver takes a
+configurable GPIO and polarity (`led_gpio`, default 2; `led_active_low`);
+patterns are generated non-blocking from `esp_timer`:
+
+| Pattern | Meaning |
+|---|---|
+| Solid on | STA mode: associated, IP obtained, working normally |
+| Angry 5 Hz blink (100 ms on/off) | STA mode: connection error — association or IP failure; retrying with backoff until explicitly re-provisioned (3 s button hold) |
+| Slow 0.5 Hz blink (1 s on/off) | AP mode: self-hosted network (first-boot setup, or portable operation) |
+
+GPIO2 is a strapping pin, but is safe for post-boot LED use: strapping is
+latched only at reset — when the pin is Hi-Z with the board's own pulls —
+and GPIO2 accepts "any value" for SPI boot (§2.3). If a board's LED hangs
+off another pin or is inverted, both are configurable.
 
 ---
 

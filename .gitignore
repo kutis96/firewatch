@@ -1,5 +1,7 @@
 # PlatformIO
 .pio/
+*.log
+pio_out.txt
 
 # Editor / OS
 .vscode/

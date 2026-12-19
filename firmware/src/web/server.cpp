@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>       // approved dependency
 #include <LittleFS.h>          // arduino-esp32 core
 #include <memory>              // shared_ptr for the WS broadcast buffer
+#include <new>                 // std::bad_alloc (broadcaster OOM guard)
 #include <vector>
 #include <time.h>
 
@@ -504,6 +505,13 @@ void WebServer::broadcasterTask(void* arg) {
   for (;;) {
     vTaskDelay(20); // ~50 fps broadcast cap; slow clients drop frames by design
     if (!g_wsLive || g_wsLive->count() == 0) continue; // no listeners: skip the copy entirely
+
+    // Drop, don't OOM: each in-flight frame pins a ~10 KB heap buffer until
+    // every client has sent it. If the heap is tight (stalled clients,
+    // fragmentation), dropping this frame is far better than a bad_alloc ->
+    // std::terminate() -> abort of the whole device.
+    if (ESP.getFreeHeap() < 24 * 1024) { self->ws_drops_++; continue; }
+
     uint16_t w = 0, h = 0;
     FrameHub::Stats st{};
     if (!self->hub_->acquire(reinterpret_cast<uint16_t*>(outbuf + FW_ENVELOPE_SIZE), w, h, st)) continue;
@@ -512,8 +520,16 @@ void WebServer::broadcasterTask(void* arg) {
 
     // v3 broadcast: one shared buffer enqueued to every client under the
     // library's internal lock (no manual list iteration / lifetime issues).
+    // WS_MAX_QUEUED_MESSAGES=1 (build flag): a busy client discards this
+    // frame instead of queueing it — latest-wins, bounded pinning.
     const size_t len = FW_ENVELOPE_SIZE + npx * sizeof(uint16_t);
-    const AsyncWebSocketSharedBuffer buf = std::make_shared<std::vector<uint8_t>>(outbuf, outbuf + len);
+    AsyncWebSocketSharedBuffer buf;
+    try {
+      buf = std::make_shared<std::vector<uint8_t>>(outbuf, outbuf + len);
+    } catch (const std::bad_alloc&) {
+      self->ws_drops_++; // heap pressure: drop this frame rather than crash
+      continue;
+    }
     const auto status = g_wsLive->binaryAll(buf);
     if (status != AsyncWebSocket::ENQUEUED) self->ws_drops_++; // some client(s) dropped it
   }

@@ -1,6 +1,6 @@
 # FireWatch — Design Document
 
-Status: v1 design frozen for scaffolding · 2026-12-18
+Status: v1 implemented and verified on hardware (ESP32-WROOM-32 + MI48 80×62) · 2026-12-19
 License: MIT (see [LICENSE](LICENSE))
 
 FireWatch is an ESP32-based thermal camera monitor. The device serves its own web
@@ -256,27 +256,33 @@ EN/CHIP_PU must never float (dev boards provide a pull-up + button).
 
 ### 3.3 Camera backend abstraction
 
-Device-agnostic by construction; the canonical form (§1.3) is the contract:
+Device-agnostic by construction; the canonical form (§1.3) is the contract. As built
+(`camera/backend_i.h`):
 
-```c
-typedef struct {
-    const char *name;            // "mi48", "mlx90640", ...
-    uint16_t width, height;
-    float max_fps;
-    camera_source_t source;      // PUSH (D_READY-driven) or POLLED
-} camera_caps_t;
+```cpp
+struct CameraCaps {                 // sensor geometry + source style
+  const char* name; uint16_t width, height; float max_fps; bool push_source;
+};
+struct FilterCfg {                  // generic filtering request (§3.4)
+  bool temporal_enable; uint16_t temporal_strength;
+  bool rollavg_enable; uint8_t rollavg_frames;
+  bool median_enable;  uint8_t median_kernel;
+};
+struct BackendCfg { float fps_target, emissivity, offset_corr_c; /* + sensor-specific knobs */ };
 
-typedef struct camera_backend {
-    esp_err_t (*init)(const backend_cfg_t *cfg);
-    esp_err_t (*set_fps)(float fps);            // best effort; report actual
-    esp_err_t (*read_frame)(uint16_t *kelvin_x10, uint32_t timeout_ms);
-    esp_err_t (*set_emissivity)(float e);       // optional, may be NULL
-    esp_err_t (*deinit)(void);
-    const camera_caps_t *caps;
-} camera_backend_t;
+class ThermalBackend {
+  virtual bool begin(const BackendCfg& cfg) = 0;   // non-blocking after return
+  virtual bool setFps(float fps) = 0;              // best effort; report actual
+  virtual bool setFilters(const FilterCfg& f);     // default: no-op (unsupported)
+  virtual bool readFrame(uint16_t* out, uint32_t timeout_ms) = 0; // canonical K×10
+  virtual float actualFps() const;
+  virtual uint32_t sourceEdges() const;            // D_READY ISR count (bring-up aid)
+  virtual const CameraCaps& caps() const = 0;
+};
+ThermalBackend* createBackend();    // registry / factory
 ```
 
-- A registry + factory selects the backend (Kconfig build flag or NVS setting).
+- A registry + factory selects the backend (v1: compile-time; NVS selection is roadmap).
 - **Scaling is pre-baked inside each backend**: MI48 raw is already K×10; a
   future MLX90640 backend would apply its object-temperature formula and
   normalize to the same canonical `uint16` K×10. The pipeline, rule engine,
@@ -389,7 +395,7 @@ own `performance.now()` for user-facing time; the two bases never mix.
 | `/api/rules` | GET/POST | list rules (GET), or fetch one with `?id=`; create via POST |
 | `/api/rules?id=…` | PUT/DELETE | replace / remove a rule |
 | `/api/rules/test?id=…` | POST | fire a synthetic test event to the rule's webhook |
-| `/api/config` | GET/PUT | fps, check cadence, emissivity, offset corr, units (presentation hint), WiFi, token, hostname |
+| `/api/config` | GET/PUT | fps, check cadence, emissivity/offset, sensor `filters` block (applied live), hostname, token, WiFi |
 | `/api/cameras` | GET | active backend caps (drives UI canvas sizing) |
 | `/api/events` | GET | webhook event log ring buffer |
 | `/` | GET | UI (LittleFS) |
@@ -507,21 +513,29 @@ Unknown placeholders render empty.
 
 ## 7. Web UI (vanilla JS, no build step)
 
-Served from LittleFS at `/`. Single page, ES modules, no frameworks:
+Served from LittleFS at `/`. Single page of vanilla JS (`data/app.js`), no
+frameworks, no build step:
 
-- **Live view**: WS binary → `Int16Array` view over the frame → palette LUT
-  (256 entries × RGB; ironbow default, plus grayscale/rainbow/arctic presets)
-  → offscreen canvas at sensor resolution (dims read from the frame header)
-  → `drawImage` upscale to display size (nearest-neighbor toggle for honest
-  pixel view). Auto range (frame min/max) or fixed range per config.
-- **Overlays**: hover crosshair with temperature readout (display unit),
-  drag-select ROI that writes into a new/edit rule, max/min markers.
-- **Stats panel**: max/mean/min, actual fps, drop counter (circular-counter
-  math per §4.3), sparkline of metric history (`/api/history`).
+- **Live view**: WS binary → `Uint16Array` view over the frame → palette LUT
+  (256 entries × RGB; ironbow default, plus jet/grayscale) → offscreen canvas
+  at sensor resolution (dims read from the frame header) → nearest-neighbor
+  `drawImage` upscale. Auto range (per frame) or fixed range. **Rotation
+  0/90/180/270°** is display-only (sensor placement in the real world); the
+  canvas axes swap for 90/270 and the blit transform matches the hit-test
+  mapping exactly.
+- **Pointer interaction** (all stored/handled in sensor space, so it survives
+  rotation changes and sensor swaps):
+  - hover tooltip: temperature (current display unit) + sensor pixel coords;
+  - click to add / click again to remove **persistent markers** (localStorage),
+    each drawn as a crosshair with a live temperature label;
+  - **drag to draw a rule ROI**: on mouse-up the rule form's ROI fields
+    (new-rule or edit-in-progress) are filled in — no guess-and-verify loop.
+- **Stats panel**: max/min/mean, received fps, drop counter (circular-counter
+  math per §4.3).
 - **Rules editor**: form per §5.1 incl. webhook URL/method/body/headers and
   Test button.
-- **Config panel**: fps, check cadence, emissivity/offset, units (°C/K/°F —
-  presentation only), WiFi STA credentials, optional auth token, hostname.
+- **Config panel**: fps, check cadence, emissivity/offset, sensor filtering
+  controls (§3.4), hostname, LED, auth token, WiFi provisioning.
 - **Event log**: recent webhook firings with state.
 - Everything degrades gracefully: a backgrounded tab simply stops consuming;
   latest-wins handles it server-side.
@@ -530,9 +544,11 @@ Served from LittleFS at `/`. Single page, ES modules, no frameworks:
 
 ## 8. Configuration, network, security
 
-- **Config store**: NVS via `Preferences`; namespaces: `config` (system),
-  `rules` (blob), `wifi` (credentials). Defaults per §5; corrupt config →
-  factory defaults + logged warning.
+- **Config store**: NVS via `Preferences`; namespaces: `fw` (system),
+  `fwifi` (WiFi credentials — deliberately *not* `"wifi"`, which is the
+  Arduino core's own persistent-store namespace), `rules` (JSON). Every key is
+  self-healed against the current schema at load (missing/oversized → default,
+  logged); corrupt config → factory defaults + logged warning.
 - **WiFi**: never hardcoded; explicitly provisioned per §8.1. Network mode
   (STA vs. self-hosted AP) is a user-selected, persistent state; status
   indicated per §8.2.
@@ -661,3 +677,35 @@ firewatch/
 - ESP32 TRM v5.9: https://www.espressif.com/sites/default/files/documentation/esp32_technical_reference_manual_en.pdf
 - ESPAsyncWebServer (ESP32Async fork): https://github.com/ESP32Async/ESPAsyncWebServer
 - ArduinoJson: https://arduinojson.org/
+- MI48x3 Datasheet v3.1.3: https://files.waveshare.com/wiki/Thermal-Camera-HAT/MI48x3--Datasheet--v3.1.3..pdf
+
+---
+
+## 12. Bring-up findings (verified against source / hardware)
+
+Traps hit during v1 bring-up, recorded so future sensor/backend work doesn't
+rediscover them:
+
+1. **`Preferences::put*` return semantics are inverted** from intuition: the
+   Arduino core returns `strlen(value)` (or 1) on *success* and `0` on
+   *failure*. An `== 0` check therefore treats every successful write as a
+   failure. Write unconditionally and verify via `isKey()` after the fact.
+2. **NVS is type-strict per key.** Writing a rule with `putString` and reading
+   it with `getBytes` fails silently (type mismatch → default). Keep write and
+   read accessors symmetric.
+3. **WiFi power save throttles the WebSocket stream** to ~3 fps in STA mode.
+   `WiFi.setSleep(false)` on both STA connect paths restores full rate.
+4. **`WiFi.macAddress()` returns all zeroes before the first connection**
+   (known core bug). Use `Network.macAddress()` (base MAC) for a stable
+   device identity at boot.
+5. **`pio run` alone does not rebuild the LittleFS image** when `data/`
+   changes. Use `pio run -t buildfs` / `-t uploadfs` (or wipe `.pio` and
+   rebuild).
+6. **MI48 frame format**: when the header is present it is always 80 words
+   (8 documented + 72 reserved); every word must be clocked out per frame or
+   D_READY never deasserts. Temperatures are natively Kelvin×10 — i.e. already
+   the canonical form (§4.1); the backend does no conversion for this sensor.
+7. **ESPAsyncWebServer v3 has no URI wildcards** (`:id`); rule identity
+   travels as a query parameter (§4.5).
+8. **Strapping-pin discipline pays off**: keeping GPIO0/2/5/12/15, GPIO6–11
+   and UART0 clear of camera signals (§2.3/§2.4) meant zero boot-mode surprises.

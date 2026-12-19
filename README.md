@@ -9,14 +9,21 @@ anybody?) and remotely shut them down before they catch fire.
 
 - **Live view**: raw thermal frames over WebSocket (no JPEG — the array is
   80×62, raw binary is ~250 KB/s and the browser does the colorizing),
-  rendered to canvas with selectable palettes. Dropped frames are a design
-  feature: latest-wins, realtimeness first.
+  rendered to canvas with selectable palettes and 0/90/180/270° rotation.
+  Dropped frames are a design feature: latest-wins, realtimeness first.
+- **Interactive analysis** (all in the browser, sensor-space so it survives
+  rotation): hover for the temperature under the cursor, click to pin
+  persistent markers with live temperature labels, drag to draw a rule ROI
+  straight into the rule form.
 - **API**: async, non-blocking. `GET /api/snapshot` for the last-read data,
-  rules CRUD, status, history.
+  rules CRUD, status, history, webhook event log.
 - **Rules**: threshold + hysteresis band + dwell + cooldown, ROI in normalized
   coordinates, evaluated at a configurable cadence.
 - **Webhooks**: per-rule URL, HTTP method, optional payload template,
   optional headers — all configurable from the UI, with a test button.
+- **Sensor filtering controls**: the MI48's temporal / rolling-average /
+  median filters are exposed in the UI (enable + strength/frame-count/kernel),
+  NVS-persisted and applied live — no reboot.
 - **Pluggable camera backends**: v1 ships the Waveshare module (Meridian
   MI48xx, 80×62 LWIR, up to 25 fps); the backend interface accommodates
   MLX90640/42-style sensors later without touching the pipeline or UI.
@@ -63,22 +70,27 @@ for portable, router-free streaming. See
 
 ```bash
 # build & flash (PlatformIO)
-pio run -t upload
+pio run -t upload          # firmware
 pio run -t uploadfs        # web UI assets → LittleFS
 
 # first boot: join the "firewatch-xxxx" AP — the setup page pops up
 # (or browse http://192.168.4.1) and enter your WiFi credentials
 
 # open the monitor
-# → http://firewatch.local  (or the board's IP from the serial log)
+# → http://firewatch.local  (mDNS; the name carries the MAC suffix)
+#   or the board's IP from the serial log (pio device monitor -b 115200)
 ```
+
+> Gotcha: plain `pio run` does **not** rebuild the LittleFS image when
+> `data/` changes — use `pio run -t buildfs` / `-t uploadfs` (or wipe `.pio`
+> and rebuild). See [DESIGN.md §12](DESIGN.md).
 
 ## Documentation
 
 - [DESIGN.md](DESIGN.md) — full design: architecture, wire protocol (with
   circular-counter overflow rules), rule engine, webhooks, hardware/strapping
-  analysis, API reference.
-- `docs/` — bring-up notes and supplementary material.
+  analysis, API reference, bring-up findings.
+- `docs/pinout-review.md` — GPIO/strapping pin selection worksheet.
 
 ## License
 

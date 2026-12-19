@@ -38,10 +38,9 @@ constexpr size_t HDR_CRC   = 7;
 
 constexpr uint8_t I2C_ADDR = 0x40; // default per Waveshare wiki (0x41 via 0R option)
 
-// SPI clock: a full frame is ~9.9 KB = ~80 kbit; at 20 MHz that is ~4 ms of
-// readout, comfortably inside the 40 ms period at 25 fps. Lower if CRC errors
-// appear on long/noisy wiring (10 MHz -> ~8 ms).
-constexpr uint32_t SPI_HZ = 20000000;
+// SPI clock default: a full frame is ~9.9 KB = ~80 kbit; at 20 MHz that is
+// ~4 ms of readout, comfortably inside the 40 ms period at 25 fps. Runtime-
+// configurable via mi48_spi_hz (NVS + /api/config) for wiring experiments.
 
 MI48* self_ = nullptr; // ISR trampoline target
 
@@ -123,7 +122,11 @@ bool MI48::begin(const BackendCfg& cfg) {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(100000); // conservative; the module is not in a hurry
 
-  SPI.begin(PIN_CAM_CLK, PIN_CAM_MISO, PIN_CAM_MOSI); // CS handled manually
+  SPI.begin(PIN_CAM_CLK, PIN_CAM_MISO, PIN_CAM_MOSI, -1); // CS manual
+  // arduino-esp32's SPIClass::begin() takes no frequency; the clock lives in
+  // the transaction settings, applied per frame read (readFrame).
+  spi_set_ = SPISettings(cfg.spi_hz, MSBFIRST, SPI_MODE0);
+  FW_LOG(FW_L_INFO, "cam", "SPI clock: %lu Hz", (unsigned long)cfg.spi_hz);
   pinMode(PIN_CAM_CS, OUTPUT);
   digitalWrite(PIN_CAM_CS, HIGH);
 
@@ -207,15 +210,18 @@ bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
 
   digitalWrite(PIN_CAM_CS, LOW);
   delayMicroseconds(50); // CS setup before the first clock
+  SPI.beginTransaction(spi_set_);
 
   bool ok = true;
-  uint8_t hdr[HDR_WORDS] = {0};
+  uint16_t hdr[HDR_WORDS] = {0}; // 16-bit words: truncating to uint8_t here
+                                  // mangles the header CRC (word 7) -> false mismatches
   if (header_) {
     for (size_t i = 0; i < HDR_WORDS; i++) hdr[i] = readWord();
   }
   for (uint16_t i = 0; i < pixels_; i++) out[i] = readWord();
 
   digitalWrite(PIN_CAM_CS, HIGH);
+  SPI.endTransaction();
 
   if (header_) {
     // CRC-16/CCITT-FALSE over the pixel payload bytes in wire order.
@@ -230,7 +236,8 @@ bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
     }
     if (crc != hdr[HDR_CRC]) {
       crc_errors_++;
-      FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "frame CRC mismatch (%lu so far) - wiring/SPI clock too fast?", (unsigned long)crc_errors_);
+      FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "frame CRC mismatch (%lu so far, hdr FRCNT=%u) - wiring/SPI clock too fast?",
+                       (unsigned long)crc_errors_, (unsigned)hdr[0]);
     }
   }
 

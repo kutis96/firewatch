@@ -21,6 +21,7 @@ struct BackendCfg {
   float emissivity = 0.95f;   // 0..1, applied if the sensor supports it
   float offset_corr_c = 0.0f; // whole-frame offset in deg C, applied if supported
   int header_mode = 0;        // MI48-specific: 0 auto / 1 force on / -1 force off (ignored by others)
+  uint32_t spi_hz = 20000000; // SPI readout clock (MI48; ignored by polled backends)
 };
 
 class ThermalBackend {

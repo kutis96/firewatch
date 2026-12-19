@@ -115,11 +115,19 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
   });
 
   // ---- static UI from LittleFS (data/) ----
-  if (!LittleFS.begin(true)) FW_LOG(FW_L_ERROR, "web", "LittleFS mount FAILED - UI/API assets unavailable");
+  const bool fs_ok = LittleFS.begin(true);
+  if (!fs_ok) FW_LOG(FW_L_ERROR, "web", "LittleFS mount FAILED - UI/API assets unavailable");
   server.serveStatic("/", LittleFS, "").setDefaultFile("index.html");
-  server.onNotFound([](AsyncWebServerRequest* req) {
-    if (req->url().startsWith("/api/")) req->send(404, "application/json", "{\"error\":\"not found\"}");
-    else req->redirect("/"); // SPA fallback
+  server.onNotFound([fs_ok](AsyncWebServerRequest* req) {
+    if (req->url().startsWith("/api/")) { req->send(404, "application/json", "{\"error\":\"not found\"}"); return; }
+    // SPA fallback — but never for "/" itself: if the filesystem is empty or
+    // unmounted, redirecting there would loop forever (ERR_TOO_MANY_REDIRECTS).
+    if (req->url() == "/") {
+      req->send(fs_ok ? 500 : 503, "text/plain",
+                 "FireWatch: UI assets not flashed - run: pio run -t uploadfs\r\n");
+      return;
+    }
+    req->redirect("/");
   });
 
   const auto guard = [this](AsyncWebServerRequest* req) -> bool {
@@ -373,6 +381,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     sys["check_interval_ms"] = s.check_interval_ms;
     sys["emissivity"] = s.emissivity;
     sys["offset_corr_c"] = s.offset_corr_c;
+    sys["mi48_spi_hz"] = s.mi48_spi_hz;
     JsonObject wf = doc["wifi"].to<JsonObject>();
     wf["ssid"] = cfg_->wifi().ssid;
     wf["ap_mode"] = cfg_->wifi().ap_mode;
@@ -401,6 +410,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       s.check_interval_ms = static_cast<uint32_t>(sysj["check_interval_ms"] | s.check_interval_ms);
       s.emissivity = static_cast<float>(sysj["emissivity"] | s.emissivity);
       s.offset_corr_c = static_cast<float>(sysj["offset_corr_c"] | s.offset_corr_c);
+      s.mi48_spi_hz = static_cast<uint32_t>(sysj["mi48_spi_hz"] | s.mi48_spi_hz);
       if (cfg_->saveSystem(s)) changed = true;
     }
 

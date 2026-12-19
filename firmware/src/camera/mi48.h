@@ -3,6 +3,8 @@
 // FireWatch — MI48xx (SenXor) backend for the Waveshare Thermal Camera Module.
 // Protocol ported from the vendor demo (pysenxor/mi48.py); see DESIGN.md §2.1/§3.4.
 
+#include <SPI.h>
+
 #include "camera/backend_i.h"
 
 class MI48 : public ThermalBackend {
@@ -30,6 +32,7 @@ private:
   float maxfps_ = 25.5f;
   uint8_t divisor_ = 1;
 
+  SPISettings spi_set_{20000000, MSBFIRST, SPI_MODE0}; // clock from config, set in begin()
   volatile bool ready_flag_ = false;
   uint32_t frames_read_ = 0;
   uint32_t crc_errors_ = 0;

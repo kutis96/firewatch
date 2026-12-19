@@ -18,6 +18,8 @@ void ConfigStore::clamp(SystemConfig& c) {
   if (c.check_interval_ms > 60000) c.check_interval_ms = 60000;
   if (!(c.emissivity > 0.0f && c.emissivity <= 1.0f)) c.emissivity = 0.95f;
   if (c.mi48_header_mode != -1 && c.mi48_header_mode != 1) c.mi48_header_mode = 0;
+  if (c.mi48_spi_hz < 100000) c.mi48_spi_hz = 100000;
+  if (c.mi48_spi_hz > 40000000) c.mi48_spi_hz = 40000000;
 }
 
 void ConfigStore::load() {
@@ -36,6 +38,7 @@ void ConfigStore::load() {
   system_.emissivity         = p.getFloat("emis", 0.95f);
   system_.offset_corr_c      = p.getFloat("offc", 0.0f);
   system_.mi48_header_mode   = p.getInt("hdrmode", 0);
+  system_.mi48_spi_hz        = static_cast<uint32_t>(p.getULong("spihz", 20000000));
   clamp(system_);
   p.end();
 
@@ -64,7 +67,8 @@ bool ConfigStore::saveSystem(const SystemConfig& c) {
             p.putULong("chkn", cc.check_every_frames) == 0 &&
             p.putFloat("emis", cc.emissivity) == 0 &&
             p.putFloat("offc", cc.offset_corr_c) == 0 &&
-            p.putInt("hdrmode", cc.mi48_header_mode) == 0;
+            p.putInt("hdrmode", cc.mi48_header_mode) == 0 &&
+            p.putULong("spihz", cc.mi48_spi_hz) == 0;
   p.end();
   if (ok) system_ = cc;
   return ok;

@@ -1,0 +1,11 @@
+# Keep source files LF in the working tree: GCC macro line-continuations in
+# fw_log.h break if a CR sneaks in before the trailing backslash.
+*.h    text eol=lf
+*.cpp  text eol=lf
+*.c    text eol=lf
+*.ini  text eol=lf
+*.csv  text eol=lf
+*.js   text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.md   text eol=lf

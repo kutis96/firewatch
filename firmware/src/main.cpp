@@ -143,16 +143,21 @@ void loop() {
   // healthy" probe during bring-up and in the field.
   static uint32_t last_beat = 0;
   static uint32_t last_frames = 0;
+  static uint32_t last_edges = 0;
   const uint32_t now = millis();
   if (now - last_beat < 10000) return;
   const uint32_t frames = g_hub.framesPublished();
+  const uint32_t edges = g_cam->sourceEdges();
   const uint32_t fps_x10 = (frames - last_frames) / ((now - last_beat) / 1000) * 10;
+  const uint32_t edge_delta = edges - last_edges; // u32 wraparound-safe
   last_frames = frames;
+  last_edges = edges;
   last_beat = now;
 
-  FW_LOG(FW_L_INFO, "stat", "heap=%u min_heap=%u frames=%u (%u.%u fps) wifi=%s rssi=%d rules=%u hooks_q=%u",
+  FW_LOG(FW_L_INFO, "stat", "heap=%u min_heap=%u frames=%u (%u.%u fps) edges=%u wifi=%s rssi=%d rules=%u hooks_q=%u",
          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
          (unsigned)frames, fps_x10 / 10, fps_x10 % 10,
+         (unsigned)edge_delta,
          WifiManager::stateName(g_wifi.state()), WiFi.RSSI(),
          (unsigned)g_rules.count(), (unsigned)g_hooks.queueDepth());
 }

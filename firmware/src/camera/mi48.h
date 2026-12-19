@@ -14,6 +14,7 @@ public:
   bool setFps(float fps) override;
   bool readFrame(uint16_t* out, uint32_t timeout_ms) override;
   float actualFps() const override;
+  uint32_t sourceEdges() const override { return ready_edges_; }
   const CameraCaps& caps() const override { return caps_; }
 
   // Diagnostics (surfaced via /api/status).
@@ -34,6 +35,7 @@ private:
 
   SPISettings spi_set_{20000000, MSBFIRST, SPI_MODE0}; // clock from config, set in begin()
   volatile bool ready_flag_ = false;
+  volatile uint32_t ready_edges_ = 0; // D_READY ISR edge counter (diagnostics)
   uint32_t frames_read_ = 0;
   uint32_t crc_errors_ = 0;
 };

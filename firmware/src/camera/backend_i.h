@@ -43,6 +43,11 @@ public:
   // Actual achieved frame rate after quantization (e.g. divisor rounding).
   virtual float actualFps() const { return 0.0f; }
 
+  // Count of hardware source-strobe ISR edges (D_READY for MI48). Bring-up
+  // diagnostic: if this stays 0 while frames climb, the strobe line is not
+  // wired / floating and readout is free-running.
+  virtual uint32_t sourceEdges() const { return 0; }
+
   virtual const CameraCaps& caps() const = 0;
 };
 

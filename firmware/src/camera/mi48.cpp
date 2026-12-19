@@ -66,7 +66,7 @@ uint16_t readWord() {
 } // namespace
 
 void MI48::onReadyISR() {
-  if (self_) self_->ready_flag_ = true;
+  if (self_) { self_->ready_flag_ = true; self_->ready_edges_++; }
 }
 
 bool MI48::regRead(uint8_t reg, uint8_t& out) {

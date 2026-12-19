@@ -13,7 +13,9 @@ main { padding: 16px; max-width: 1100px; margin: 0 auto; }
 .tab { display: none; } .tab.active { display: block; }
 h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .8px; color: var(--dim); margin: 22px 0 10px; }
 .row { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
-#view { background:#000; border: 1px solid var(--line); border-radius: 8px; image-rendering: pixelated; max-width: 100%; }
+#view { background:#000; border: 1px solid var(--line); border-radius: 8px; image-rendering: pixelated; max-width: 100%; cursor: crosshair; }
+#tooltip { display:none; position:fixed; z-index:50; pointer-events:none; background:rgba(10,12,16,0.92); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font-size:13px; white-space:nowrap; }
+#tooltip .dim { opacity:0.6; font-size:11px; }
 .side { min-width: 240px; flex: 1; display:flex; flex-direction:column; gap:6px; }
 table#statstable td { padding: 3px 10px 3px 0; font-variant-numeric: tabular-nums; }
 label { display: block; margin: 8px 0; color: var(--dim); font-size: 14px; }

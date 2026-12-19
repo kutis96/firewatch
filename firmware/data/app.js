@@ -68,28 +68,112 @@ let drops = 0;
 let fpsCount = 0, fpsShown = 0, lastFpsT = Date.now();
 let rulesCache = []; // rule ROIs drawn as overlays (refreshed by loadRules)
 
-// ROI outlines live on the display canvas, after the nearest-neighbor blit:
-// crisp 1-2 px lines regardless of sensor resolution. Dashed white = normal,
-// solid red = rule is in ALARM. Full-frame ROIs are skipped (they would just
-// trace the canvas edge).
-function drawRoiOverlays() {
-  if (!rulesCache.length) return;
-  const W = view.width, H = view.height;
+// ---------- display-space interaction: rotation, markers, hover, ROI drag ----------
+// Rotation is a DISPLAY-ONLY concern (sensor placement in the real world).
+// Markers and drawn ROIs are stored in SENSOR space (normalized 0..1), so
+// they survive rotation changes and sensor swaps, and drawn ROIs round-trip
+// correctly into the rule engine, which evaluates in sensor coordinates.
+const UP = 8; // upscale factor: sensor pixel -> UP×UP canvas block
+let rot = parseInt(localStorage.getItem("fw_rot") || "0", 10) % 360;
+if (![0, 90, 180, 270].includes(rot)) rot = 0;
+let frameData = { w: 0, h: 0, px: null }; // latest frame, sensor space
+let markers = loadMarkers();               // [{x,y}] normalized sensor space
+let pendingRoi = null;                     // {x,y,w,h} normalized, drawn while adjusting
+
+function loadMarkers() {
+  try { const m = JSON.parse(localStorage.getItem("fw_markers") || "[]"); return Array.isArray(m) ? m.slice(0, 64) : []; }
+  catch (_) { return []; }
+}
+function saveMarkers() { localStorage.setItem("fw_markers", JSON.stringify(markers)); }
+
+// Display-canvas pixel -> sensor pixel (exact inverse of the blit transform)
+function canvasToSensor(mx, my) {
+  const W = frameData.w, H = frameData.h;
+  if (!W || !frameData.px) return null;
+  const cx = Math.floor(mx / UP), cy = Math.floor(my / UP);
+  let sx, sy;
+  if (rot === 90)       { sx = cy;          sy = H - 1 - cx; }
+  else if (rot === 180) { sx = W - 1 - cx; sy = H - 1 - cy; }
+  else if (rot === 270) { sx = W - 1 - cy; sy = cx; }
+  else                   { sx = cx;          sy = cy; }
+  return [Math.min(W - 1, Math.max(0, sx)), Math.min(H - 1, Math.max(0, sy))];
+}
+
+// Sensor pixel -> display-canvas pixel (top-left of the UP×UP block)
+function sensorToCanvas(sx, sy) {
+  const W = frameData.w, H = frameData.h;
+  if (rot === 90)  return [(H - 1 - sy) * UP, sx * UP];
+  if (rot === 180) return [(W - 1 - sx) * UP, (H - 1 - sy) * UP];
+  if (rot === 270) return [sy * UP, (W - 1 - sx) * UP];
+  return [sx * UP, sy * UP];
+}
+
+// Stroke an axis-aligned rect given in sensor-pixel coords (fractions ok);
+// rotation maps axis-aligned to axis-aligned, so min/max over the corners.
+function strokeSensorRect(x0, y0, x1, y1, color, lw, dash) {
+  const c = [sensorToCanvas(x0, y0), sensorToCanvas(x1, y0), sensorToCanvas(x0, y1), sensorToCanvas(x1, y1)];
+  let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  for (const pt of c) {
+    if (pt[0] < minx) minx = pt[0]; if (pt[0] > maxx) maxx = pt[0];
+    if (pt[1] < miny) miny = pt[1]; if (pt[1] > maxy) maxy = pt[1];
+  }
+  vctx.strokeStyle = color; vctx.lineWidth = lw; vctx.setLineDash(dash);
+  vctx.strokeRect(minx + 0.5, miny + 0.5, Math.max(1, maxx - minx - 1), Math.max(1, maxy - miny - 1));
+}
+
+// Overlays, drawn after the (rotated) blit: rule ROI outlines (dashed white /
+// solid red in alarm), the pending drawn ROI (yellow), and persistent markers
+// (crosshair + live temperature label).
+function drawOverlays() {
+  const W = frameData.w, H = frameData.h;
+  if (!W) return;
   vctx.save();
   for (const r of rulesCache) {
     const roi = r.roi || { x: 0, y: 0, w: 1, h: 1 };
     if (roi.x <= 0 && roi.y <= 0 && roi.w >= 1 && roi.h >= 1) continue;
     const alarm = r.state === "alarm";
-    vctx.strokeStyle = alarm ? "#ff2222" : "rgba(255, 255, 255, 0.85)";
-    vctx.lineWidth = alarm ? 2 : 1;
-    vctx.setLineDash(alarm ? [] : [4, 3]);
-    vctx.strokeRect(roi.x * W + 0.5, roi.y * H + 0.5, roi.w * W - 1, roi.h * H - 1);
+    strokeSensorRect(roi.x * W, roi.y * H, (roi.x + roi.w) * W, (roi.y + roi.h) * H,
+                     alarm ? "#ff2222" : "rgba(255, 255, 255, 0.85)", alarm ? 2 : 1, alarm ? [] : [4, 3]);
+  }
+  if (pendingRoi) {
+    strokeSensorRect(pendingRoi.x * W, pendingRoi.y * H,
+                     (pendingRoi.x + pendingRoi.w) * W, (pendingRoi.y + pendingRoi.h) * H,
+                     "#ffd97e", 2, [6, 4]);
+  }
+  vctx.setLineDash([]);
+  vctx.font = "12px monospace";
+  vctx.textBaseline = "top";
+  for (const m of markers) {
+    const sx = Math.min(W - 1, Math.max(0, Math.round(m.x * W)));
+    const sy = Math.min(H - 1, Math.max(0, Math.round(m.y * H)));
+    const pt = sensorToCanvas(sx, sy);
+    const cx = pt[0] + UP / 2, cy = pt[1] + UP / 2;
+    vctx.strokeStyle = "#00e5ff"; vctx.lineWidth = 1.5;
+    vctx.beginPath();
+    vctx.moveTo(cx - UP, cy); vctx.lineTo(cx + UP, cy);
+    vctx.moveTo(cx, cy - UP); vctx.lineTo(cx, cy + UP);
+    vctx.stroke();
+    vctx.beginPath(); vctx.arc(cx, cy, UP * 0.9, 0, Math.PI * 2); vctx.stroke();
+    if (frameData.px) {
+      const label = fmt(frameData.px[sy * W + sx]);
+      const tx = Math.min(view.width - 76, Math.max(2, cx + UP));
+      const ty = Math.min(view.height - 16, Math.max(2, cy - UP));
+      vctx.lineWidth = 3; vctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+      vctx.strokeText(label, tx, ty);
+      vctx.fillStyle = "#00e5ff"; vctx.fillText(label, tx, ty);
+    }
   }
   vctx.restore();
 }
 
 function renderFrame(w, h, px) {
+  frameData = { w, h, px };
   if (off.width !== w || off.height !== h) { off.width = w; off.height = h; }
+  // Display canvas follows rotation: 90/270 swap the axes.
+  const dw = (rot % 180) ? h * UP : w * UP;
+  const dh = (rot % 180) ? w * UP : h * UP;
+  if (view.width !== dw) view.width = dw;
+  if (view.height !== dh) view.height = dh;
   const lut = PALETTES[$("palette").value] || PALETTES.ironbow;
   let lo, hi;
   if ($("rangemode").value === "fixed") {
@@ -110,9 +194,110 @@ function renderFrame(w, h, px) {
   }
   octx.putImageData(img, 0, 0);
   vctx.imageSmoothingEnabled = false; // honest nearest-neighbor upscale
-  vctx.drawImage(off, 0, 0, view.width, view.height);
-  drawRoiOverlays();
+  // Rotation via transform: keeps the blit hardware-fast and exactly aligned
+  // with sensorToCanvas()/canvasToSensor() used for overlays and hit-testing.
+  if (rot === 90) vctx.setTransform(0, UP, -UP, 0, dw, 0);
+  else if (rot === 180) vctx.setTransform(-UP, 0, 0, -UP, dw, dh);
+  else if (rot === 270) vctx.setTransform(0, -UP, UP, 0, 0, dh);
+  else vctx.setTransform(UP, 0, 0, UP, 0, 0);
+  vctx.drawImage(off, 0, 0);
+  vctx.setTransform(1, 0, 0, 1, 0, 0);
+  drawOverlays();
 }
+
+// ---------- pointer interaction: hover temperature, markers, ROI drag ----------
+const tooltip = $("tooltip");
+let dragStart = null; // [mx,my] display-canvas coords
+let dragging = false;
+
+function evtToCanvas(e) {
+  const r = view.getBoundingClientRect();
+  return [(e.clientX - r.left) * (view.width / r.width), (e.clientY - r.top) * (view.height / r.height)];
+}
+
+function updatePendingRoi(mx, my) {
+  const a = canvasToSensor(dragStart[0], dragStart[1]);
+  const b = canvasToSensor(mx, my);
+  if (!a || !b) return;
+  const W = frameData.w, H = frameData.h;
+  const x0 = Math.min(a[0], b[0]), x1 = Math.max(a[0], b[0]);
+  const y0 = Math.min(a[1], b[1]), y1 = Math.max(a[1], b[1]);
+  pendingRoi = { x: x0 / W, y: y0 / H, w: (x1 - x0 + 1) / W, h: (y1 - y0 + 1) / H };
+}
+
+// A finished drag fills the rule form's ROI fields — the numbers you'd otherwise
+// guess. Works for both the New-rule form and an Edit in progress.
+function finalizePendingRoi() {
+  if (!pendingRoi) return;
+  $("rf-roix").value = Math.round(pendingRoi.x * 100);
+  $("rf-roiy").value = Math.round(pendingRoi.y * 100);
+  $("rf-roiw").value = Math.max(1, Math.round(pendingRoi.w * 100));
+  $("rf-roih").value = Math.max(1, Math.round(pendingRoi.h * 100));
+  $("livehint").innerHTML = `ROI drawn: <b>${$("rf-roix").value},${$("rf-roiy").value} ${$("rf-roiw").value}×${$("rf-roih").value}%</b> — filled into the Rules form; finish and save there.`;
+}
+
+function toggleMarkerAt(mx, my) {
+  const s = canvasToSensor(mx, my);
+  if (!s) return;
+  const W = frameData.w, H = frameData.h;
+  const HIT = UP * 1.75; // generous click radius, display pixels
+  for (let i = 0; i < markers.length; i++) {
+    const msx = Math.round(markers[i].x * W), msy = Math.round(markers[i].y * H);
+    const pt = sensorToCanvas(msx, msy);
+    if (Math.hypot(pt[0] + UP / 2 - mx, pt[1] + UP / 2 - my) <= HIT) {
+      markers.splice(i, 1); saveMarkers(); return;
+    }
+  }
+  markers.push({ x: +(s[0] / W).toFixed(4), y: +(s[1] / H).toFixed(4) });
+  if (markers.length > 64) markers.shift();
+  saveMarkers();
+}
+
+function updateTooltip(e) {
+  const pt = evtToCanvas(e);
+  const s = frameData.px ? canvasToSensor(pt[0], pt[1]) : null;
+  if (!s) { tooltip.style.display = "none"; return; }
+  tooltip.innerHTML = `<b>${fmt(frameData.px[s[1] * frameData.w + s[0]])}</b> <span class="dim">sensor ${s[0]},${s[1]}</span>`;
+  tooltip.style.display = "block";
+  const pad = 14;
+  const r = tooltip.getBoundingClientRect();
+  let x = e.clientX + pad, y = e.clientY + pad;
+  if (x + r.width > window.innerWidth - 4) x = e.clientX - r.width - pad;
+  if (y + r.height > window.innerHeight - 4) y = e.clientY - r.height - pad;
+  tooltip.style.left = x + "px"; tooltip.style.top = y + "px";
+}
+
+view.addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  dragStart = evtToCanvas(e);
+  dragging = false;
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragStart) return;
+  const pt = evtToCanvas(e);
+  if (!dragging && Math.hypot(pt[0] - dragStart[0], pt[1] - dragStart[1]) > UP * 1.5) dragging = true;
+  if (dragging) { updatePendingRoi(pt[0], pt[1]); tooltip.style.display = "none"; }
+});
+window.addEventListener("mouseup", (e) => {
+  if (!dragStart) return;
+  const pt = evtToCanvas(e);
+  if (dragging) {
+    updatePendingRoi(pt[0], pt[1]);
+    finalizePendingRoi();
+  } else {
+    toggleMarkerAt(pt[0], pt[1]);
+  }
+  dragStart = null; dragging = false;
+});
+view.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+view.addEventListener("mousemove", updateTooltip);
+
+$("rot").value = String(rot);
+$("rot").onchange = () => {
+  rot = parseInt($("rot").value, 10) % 360;
+  localStorage.setItem("fw_rot", String(rot));
+};
+$("clr-markers").onclick = () => { markers = []; saveMarkers(); };
 
 function onWsMessage(ev) {
   // binaryType="arraybuffer" means ev.data IS the ArrayBuffer (it has no

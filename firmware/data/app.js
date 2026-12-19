@@ -115,26 +115,34 @@ function renderFrame(w, h, px) {
 }
 
 function onWsMessage(ev) {
-  const dv = new DataView(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength);
-  if (dv.getUint16(0, true) !== 0x4657) return; // magic "WF"
-  const w = dv.getUint16(4, true), h = dv.getUint16(6, true);
-  const idx = dv.getUint16(8, true);
-  const maxR = dv.getUint16(14, true), minR = dv.getUint16(16, true), meanR = dv.getUint16(18, true);
+  // binaryType="arraybuffer" means ev.data IS the ArrayBuffer (it has no
+  // .buffer property — that's a TypedArray thing). Be robust anyway:
+  // accept ArrayBuffer or Blob, ignore any stray text frame.
+  if (typeof ev.data === "string") return;
+  const handle = (buf) => {
+    const dv = new DataView(buf);
+    if (dv.getUint16(0, true) !== 0x4657) return; // magic "WF"
+    const w = dv.getUint16(4, true), h = dv.getUint16(6, true);
+    const idx = dv.getUint16(8, true);
+    const maxR = dv.getUint16(14, true), minR = dv.getUint16(16, true), meanR = dv.getUint16(18, true);
 
-  // circular-counter drop accounting (DESIGN.md §4.3): never compare directly
-  if (prevIdx >= 0) { const diff = (idx - prevIdx) & 0xffff; if (diff > 1) drops += diff - 1; }
-  prevIdx = idx;
+    // circular-counter drop accounting (DESIGN.md §4.3): never compare directly
+    if (prevIdx >= 0) { const diff = (idx - prevIdx) & 0xffff; if (diff > 1) drops += diff - 1; }
+    prevIdx = idx;
 
-  renderFrame(w, h, new Uint16Array(ev.data.buffer, ev.data.byteOffset + 24, w * h));
-  fpsCount++;
-  const now = Date.now();
-  if (now - lastFpsT >= 1000) { fpsShown = Math.round((fpsCount * 1000) / (now - lastFpsT)); fpsCount = 0; lastFpsT = now; }
+    renderFrame(w, h, new Uint16Array(buf, 24, w * h));
+    fpsCount++;
+    const now = Date.now();
+    if (now - lastFpsT >= 1000) { fpsShown = Math.round((fpsCount * 1000) / (now - lastFpsT)); fpsCount = 0; lastFpsT = now; }
 
-  $("st-max").textContent = fmt(maxR);
-  $("st-min").textContent = fmt(minR);
-  $("st-mean").textContent = fmt(meanR);
-  $("st-fps").textContent = fpsShown;
-  $("st-drops").textContent = drops;
+    $("st-max").textContent = fmt(maxR);
+    $("st-min").textContent = fmt(minR);
+    $("st-mean").textContent = fmt(meanR);
+    $("st-fps").textContent = fpsShown;
+    $("st-drops").textContent = drops;
+  };
+  if (ev.data instanceof Blob) ev.data.arrayBuffer().then(handle);
+  else handle(ev.data);
 }
 
 function connectWs() {

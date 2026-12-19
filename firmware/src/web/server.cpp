@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: MIT
+#include "web/server.h"
+
+#include <ESPAsyncWebServer.h> // approved dependency (ESP32Async fork, v3 API)
+#include <ArduinoJson.h>       // approved dependency
+#include <LittleFS.h>          // arduino-esp32 core
+#include <memory>              // shared_ptr for the WS broadcast buffer
+#include <vector>
+#include <time.h>
+
+namespace {
+AsyncWebSocket* g_wsLive = nullptr; // broadcaster task handle (set in begin())
+
+// Request body accumulation. Single-user LAN appliance: one in-flight write
+// request at a time is the operating assumption (documented); the handler
+// reads and clears this immediately.
+String g_body;
+// v3 body callback signature: (request, chunk, len, index, total).
+void onBody(AsyncWebServerRequest* /*req*/, uint8_t* data, size_t len, size_t index, size_t /*total*/) {
+  if (index == 0) g_body = ""; // a new request body starts
+  // The core String class has no append(); += with a sized ctor is equivalent.
+  if (g_body.length() < 8192) g_body += String(reinterpret_cast<const char*>(data), len);
+}
+
+bool authorized(const AsyncWebServerRequest* req, const SystemConfig& sys) {
+  if (!sys.auth_enabled || sys.token[0] == '\0') return true;
+  String auth = req->header("Authorization");
+  if (auth.startsWith("Bearer ")) auth = auth.substring(7);
+  if (auth.length() && auth == sys.token) return true;
+  const auto p = req->getParam("token"); // WS + fallback path (browsers can't set headers on WS)
+  return p != nullptr && p->value().length() > 0 && p->value() == sys.token;
+}
+
+const char* netStateName(NetState s) {
+  switch (s) {
+    case NetState::BOOTING:        return "booting";
+    case NetState::STA_CONNECTING: return "sta_connecting";
+    case NetState::STA_OK:         return "sta_ok";
+    case NetState::AP_MODE:        return "ap_mode";
+  }
+  return "?";
+}
+
+// Frame envelope (DESIGN.md §4.2), little-endian, 24 bytes + payload.
+void buildEnvelope(uint8_t* hdr, uint16_t w, uint16_t h, uint32_t frame_index,
+                   const FrameHub::Stats& st) {
+  auto u16 = [&](size_t off, uint16_t v) { hdr[off] = v & 0xFF; hdr[off + 1] = (v >> 8) & 0xFF; };
+  auto u32 = [&](size_t off, uint32_t v) {
+    for (int i = 0; i < 4; i++) hdr[off + i] = (v >> (8 * i)) & 0xFF;
+  };
+  u16(0, FW_MAGIC);
+  u16(2, FW_PROTO_VERSION);
+  u16(4, w);
+  u16(6, h);
+  u16(8, static_cast<uint16_t>(frame_index & 0xFFFF)); // circular (DESIGN.md §4.3)
+  u32(10, millis());                                    // uptime ms, circular
+  u16(14, st.max_raw);
+  u16(16, st.min_raw);
+  u16(18, st.mean_raw);
+  hdr[20] = 0; // flags: bit0 crc_error (per-frame tracking is v1.1)
+  hdr[21] = 0;
+  u16(22, 0); // reserved
+}
+
+HookEvent makeEvent(const Rule& r, const char* type, const EvalContext& ctx,
+                    const FrameHub::Stats& st) {
+  HookEvent ev{};
+  ev.rule_id = r.id;
+  ev.rule_name = r.name;
+  const char* st_name = (r.state == Rule::State::ALARM) ? "ALARM" : "NORMAL";
+  ev.state = st_name;      // test events don't transition the state machine
+  ev.prev_state = st_name;
+  ev.roi_x = r.roi_x; ev.roi_y = r.roi_y; ev.roi_w = r.roi_w; ev.roi_h = r.roi_h;
+  ev.event_type = type;
+  ev.metric = r.metric;
+  ev.value_canon = (r.metric == "mean") ? st.mean_raw : st.max_raw; // full-frame proxy for the payload
+  ev.thr_hi = r.thr_hi_canon;
+  ev.thr_lo = r.thr_lo_canon;
+  ev.max_raw = st.max_raw;
+  ev.min_raw = st.min_raw;
+  ev.mean_raw = st.mean_raw;
+  ev.frame_index = ctx.frame_index;
+  ev.ts_uptime_ms = millis();
+  ev.wh = r.webhook;
+  return ev;
+}
+
+// v3 has no ":id" wildcard routes: rule identity travels as ?id= (query params
+// are parsed by the server and stripped from the matched URL).
+String queryId(const AsyncWebServerRequest* req) {
+  const auto p = req->getParam("id");
+  return (p && p->value().length()) ? p->value() : String();
+}
+} // namespace
+
+void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesStore& rules,
+                      WebhookEngine& hooks, ThermalBackend* cam, WifiManager& wifi) {
+  cfg_ = &cfg;
+  hub_ = &hub;
+  hist_ = &hist;
+  rules_ = &rules;
+  hooks_ = &hooks;
+  cam_ = cam;
+  wifi_ = &wifi;
+
+  static AsyncWebServer httpd(80);
+  auto& server = httpd;
+
+  // ---- captive portal probes (DESIGN.md §8.1) ----
+  server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest* req) { req->send(204); });
+  server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest* req) { req->redirect("/"); });
+  server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest* req) {
+    req->send(200, "text/plain", "OK");
+  });
+
+  // ---- static UI from LittleFS (data/) ----
+  if (!LittleFS.begin(true)) Serial.println(F("[web] LittleFS mount failed"));
+  server.serveStatic("/", LittleFS, "").setDefaultFile("index.html");
+  server.onNotFound([](AsyncWebServerRequest* req) {
+    if (req->url().startsWith("/api/")) req->send(404, "application/json", "{\"error\":\"not found\"}");
+    else req->redirect("/"); // SPA fallback
+  });
+
+  const auto guard = [this](AsyncWebServerRequest* req) -> bool {
+    return authorized(req, cfg_->system());
+  };
+
+  // ---- /api/snapshot (DESIGN.md §4.5) ----
+  server.on(AsyncURIMatcher::exact("/api/snapshot"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    uint16_t w = 0, h = 0;
+    FrameHub::Stats st{};
+    uint16_t* px = static_cast<uint16_t*>(malloc(MAX_PIXELS * sizeof(uint16_t)));
+    if (!px || !hub_->acquire(px, w, h, st)) {
+      free(px);
+      req->send(404, "application/json", "{\"error\":\"no frame yet\"}");
+      return;
+    }
+
+    JsonDocument doc;
+    doc["width"] = w;
+    doc["height"] = h;
+    doc["frame_index"] = hub_->generation() & 0xFFFF; // circular (DESIGN.md §4.3)
+    doc["ts_uptime_ms"] = millis();
+    JsonObject stats = doc["stats"].to<JsonObject>();
+    stats["max"] = st.max_raw;   // canonical u16 K x 10 — display conversion is client-side
+    stats["min"] = st.min_raw;
+    stats["mean"] = st.mean_raw;
+
+    const auto fullP = req->getParam("full");
+    const auto gridP = req->getParam("grid");
+    if (fullP && fullP->value() == "1") {
+      JsonArray vals = doc["values"].to<JsonArray>();
+      for (size_t i = 0; i < static_cast<size_t>(w) * h; i++) vals.add(px[i]);
+    } else if (gridP && gridP->value().length() > 0) {
+      // ?grid=WxH downsampled mean matrix
+      int gw = 0, gh = 0;
+      sscanf(gridP->value().c_str(), "%dx%d", &gw, &gh);
+      if (gw >= 2 && gw <= 64 && gh >= 2 && gh <= 64) {
+        JsonArray grid = doc["grid"].to<JsonArray>();
+        for (int gy = 0; gy < gh; gy++) {
+          JsonArray row = grid.add<JsonArray>();
+          for (int gx = 0; gx < gw; gx++) {
+            const int x0 = gx * w / gw, x1 = (gx + 1) * w / gw;
+            const int y0 = gy * h / gh, y1 = (gy + 1) * h / gh;
+            uint32_t sum = 0; size_t n = 0;
+            for (int y = y0; y < y1; y++)
+              for (int x = x0; x < x1; x++) { sum += px[y * w + x]; n++; }
+            row.add(n ? static_cast<int>(sum / n) : 0);
+          }
+        }
+      }
+    }
+
+    String out;
+    serializeJson(doc, out);
+    free(px);
+    req->send(200, "application/json", out);
+  });
+
+  // ---- /api/status ----
+  server.on(AsyncURIMatcher::exact("/api/status"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    JsonDocument doc;
+    doc["fw_version"] = FW_VERSION;
+    doc["uptime_ms"] = millis();
+    doc["free_heap"] = ESP.getFreeHeap();
+    JsonObject net = doc["net"].to<JsonObject>();
+    net["state"] = netStateName(wifi_->state());
+    net["rssi"] = wifi_->rssi();
+    net["last_error"] = wifi_->lastError().c_str();
+    if (cam_) {
+      const auto& c = cam_->caps();
+      JsonObject camj = doc["camera"].to<JsonObject>();
+      camj["name"] = c.name;
+      camj["width"] = c.width;
+      camj["height"] = c.height;
+      camj["max_fps"] = c.max_fps;
+      camj["actual_fps"] = cam_->actualFps();
+    }
+    JsonObject perf = doc["perf"].to<JsonObject>();
+    perf["frames_published"] = hub_->framesPublished();
+    perf["ws_drops"] = ws_drops_;
+    perf["webhook_overflow"] = hooks_->overflowCount();
+    doc["rules"] = rules_->count();
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  // ---- /api/history ----
+  server.on(AsyncURIMatcher::exact("/api/history"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    size_t limit = 300;
+    const auto p = req->getParam("limit");
+    if (p && p->value().toInt() > 0) limit = min((size_t)p->value().toInt(), HistoryRing::CAPACITY);
+    static HistoryRing::Sample samples[HistoryRing::CAPACITY]; // single-user assumption
+    const size_t n = hist_->recent(samples, limit);
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (size_t i = 0; i < n; i++) {
+      JsonObject s = arr.add<JsonObject>();
+      s["ts_uptime_ms"] = samples[i].ts_uptime_ms;
+      s["max"] = samples[i].max_raw;   // canonical K x 10
+      s["mean"] = samples[i].mean_raw;
+    }
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  // ---- /api/rules (DESIGN.md §5) ----
+  // v3 has no ":id" wildcard routes: identity travels as ?id=.
+  //   GET    /api/rules            -> list; with ?id= -> single rule
+  //   POST   /api/rules            -> create (JSON body)
+  //   PUT    /api/rules?id=...     -> update (JSON body, id immutable)
+  //   DELETE /api/rules?id=...     -> remove
+  //   POST   /api/rules/test?id=.. -> fire a test webhook through the engine
+
+  server.on(AsyncURIMatcher::exact("/api/rules"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    const String id = queryId(req);
+    if (id.length()) {
+      Rule* r = rules_->find(id);
+      if (!r) { req->send(404, "application/json", "{\"error\":\"no such rule\"}"); return; }
+      JsonDocument doc;
+      JsonObject v = doc.to<JsonObject>();
+      v["id"] = r->id.c_str();
+      v["name"] = r->name.c_str();
+      v["enabled"] = r->enabled;
+      v["metric"] = r->metric.c_str();
+      JsonObject roi = v["roi"].to<JsonObject>();
+      roi["x"] = r->roi_x; roi["y"] = r->roi_y; roi["w"] = r->roi_w; roi["h"] = r->roi_h;
+      v["threshold_hi"] = r->thr_hi_canon;
+      v["threshold_lo"] = r->thr_lo_canon;
+      v["dwell_ms"] = r->dwell_ms;
+      v["cooldown_ms"] = r->cooldown_ms;
+      v["fire_on_resolve"] = r->fire_on_resolve;
+      v["state"] = (r->state == Rule::State::ALARM) ? "alarm" : "normal";
+      JsonObject wh = v["webhook"].to<JsonObject>();
+      wh["url"] = r->webhook.url.c_str();
+      wh["method"] = r->webhook.method.c_str();
+      wh["body_template"] = r->webhook.body_template.c_str();
+      JsonArray hs = wh["headers"].to<JsonArray>();
+      for (const auto& h : r->webhook.headers) {
+        if (!h.name[0]) continue;
+        JsonObject ho = hs.add<JsonObject>();
+        ho["name"] = h.name; ho["value"] = h.value;
+      }
+      String out;
+      serializeJson(doc, out);
+      req->send(200, "application/json", out);
+      return;
+    }
+
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (size_t i = 0; i < rules_->count(); i++) {
+      const auto& r = rules_->at(i);
+      JsonObject v = arr.add<JsonObject>();
+      v["id"] = r.id.c_str();
+      v["name"] = r.name.c_str();
+      v["enabled"] = r.enabled;
+      v["metric"] = r.metric.c_str();
+      JsonObject roi = v["roi"].to<JsonObject>();
+      roi["x"] = r.roi_x; roi["y"] = r.roi_y; roi["w"] = r.roi_w; roi["h"] = r.roi_h;
+      v["threshold_hi"] = r.thr_hi_canon;
+      v["threshold_lo"] = r.thr_lo_canon;
+      v["dwell_ms"] = r.dwell_ms;
+      v["cooldown_ms"] = r.cooldown_ms;
+      v["fire_on_resolve"] = r.fire_on_resolve;
+      v["state"] = (r.state == Rule::State::ALARM) ? "alarm" : "normal";
+      JsonObject wh = v["webhook"].to<JsonObject>();
+      wh["url"] = r.webhook.url.c_str();
+      wh["method"] = r.webhook.method.c_str();
+      wh["body_template"] = r.webhook.body_template.c_str();
+    }
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  server.on(AsyncURIMatcher::exact("/api/rules"), HTTP_POST, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    JsonDocument doc;
+    const auto err = deserializeJson(doc, g_body);
+    g_body = ""; // consume before responding
+    if (err || !doc.is<JsonObject>()) { req->send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
+    Rule r{};
+    if (!ruleFromJson(doc.as<JsonObject>(), r)) { req->send(422, "application/json", "{\"error\":\"invalid rule\"}"); return; }
+    if (rules_->find(r.id) || !rules_->create(r.id, r.name)) {
+      req->send(409, "application/json", "{\"error\":\"id exists or limit reached\"}");
+      return;
+    }
+    // copy parsed fields into the created rule (create() only sets id/name)
+    Rule* nr = rules_->find(r.id);
+    if (nr) { *nr = r; rules_->save(); }
+    req->send(201, "application/json", "{\"ok\":true}");
+  }, nullptr, onBody);
+
+  server.on(AsyncURIMatcher::exact("/api/rules"), HTTP_PUT, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    const String id = queryId(req);
+    Rule* r = (id.length()) ? rules_->find(id) : nullptr;
+    if (!r) { req->send(404, "application/json", "{\"error\":\"no such rule\"}"); return; }
+    JsonDocument doc;
+    const auto err = deserializeJson(doc, g_body);
+    g_body = ""; // consume before responding
+    if (err || !doc.is<JsonObject>()) { req->send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
+    Rule nr{};
+    nr.id = r->id; // id is immutable
+    if (!ruleFromJson(doc.as<JsonObject>(), nr)) { req->send(422, "application/json", "{\"error\":\"invalid rule\"}"); return; }
+    *r = nr;
+    r->state = Rule::State::NORMAL; // config change: restart the state machine cleanly
+    r->since_hi_ms = 0;
+    rules_->save();
+    req->send(200, "application/json", "{\"ok\":true}");
+  }, nullptr, onBody);
+
+  server.on(AsyncURIMatcher::exact("/api/rules"), HTTP_DELETE, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    const String id = queryId(req);
+    if (id.length() && rules_->remove(id)) req->send(200, "application/json", "{\"ok\":true}");
+    else req->send(404, "application/json", "{\"error\":\"no such rule\"}");
+  });
+
+  server.on(AsyncURIMatcher::exact("/api/rules/test"), HTTP_POST, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    const String id = queryId(req);
+    Rule* r = (id.length()) ? rules_->find(id) : nullptr;
+    if (!r) { req->send(404, "application/json", "{\"error\":\"no such rule\"}"); return; }
+    FrameHub::Stats st{};
+    uint16_t w = 0, h = 0;
+    bool haveFrame = hub_->acquire(nullptr, w, h, st); // stats only (dst null -> see below)
+    EvalContext ctx{nullptr, w, h, millis(), hub_->generation()};
+    hooks_->enqueue(makeEvent(*r, "test", ctx, st));
+    req->send(202, "application/json", "{\"ok\":true,\"queued\":" + String(haveFrame ? "true" : "false") + "}");
+  });
+
+  // ---- /api/config (DESIGN.md §8) ----
+  server.on(AsyncURIMatcher::exact("/api/config"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    const auto& s = cfg_->system();
+    JsonDocument doc;
+    JsonObject sys = doc["system"].to<JsonObject>();
+    sys["hostname"] = s.hostname;
+    sys["led_gpio"] = s.led_gpio;
+    sys["led_active_low"] = s.led_active_low;
+    sys["auth_enabled"] = s.auth_enabled;
+    sys["token_set"] = (s.token[0] != '\0'); // never echo the token itself
+    sys["fps_target"] = s.fps_target;
+    sys["check_interval_ms"] = s.check_interval_ms;
+    sys["emissivity"] = s.emissivity;
+    sys["offset_corr_c"] = s.offset_corr_c;
+    JsonObject wf = doc["wifi"].to<JsonObject>();
+    wf["ssid"] = cfg_->wifi().ssid;
+    wf["ap_mode"] = cfg_->wifi().ap_mode;
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  server.on(AsyncURIMatcher::exact("/api/config"), HTTP_PUT, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    JsonDocument doc;
+    const auto err = deserializeJson(doc, g_body);
+    g_body = ""; // consume before responding
+    if (err || !doc.is<JsonObject>()) { req->send(400, "application/json", "{\"error\":\"bad json\"}"); return; }
+
+    bool changed = false;
+    const JsonVariant sysj = doc["system"];
+    if (sysj && sysj.is<JsonObject>()) {
+      auto s = cfg_->system();
+      if (const char* v = sysj["hostname"].as<const char*>()) snprintf(s.hostname, sizeof(s.hostname), "%s", v);
+      s.led_gpio = static_cast<uint8_t>(sysj["led_gpio"] | s.led_gpio);
+      s.led_active_low = sysj["led_active_low"] | s.led_active_low;
+      s.auth_enabled = sysj["auth_enabled"] | s.auth_enabled;
+      if (const char* v = sysj["token"].as<const char*>()) snprintf(s.token, sizeof(s.token), "%s", v);
+      s.fps_target = static_cast<float>(sysj["fps_target"] | s.fps_target);
+      s.check_interval_ms = static_cast<uint32_t>(sysj["check_interval_ms"] | s.check_interval_ms);
+      s.emissivity = static_cast<float>(sysj["emissivity"] | s.emissivity);
+      s.offset_corr_c = static_cast<float>(sysj["offset_corr_c"] | s.offset_corr_c);
+      if (cfg_->saveSystem(s)) changed = true;
+    }
+
+    const JsonVariant wfj = doc["wifi"];
+    if (wfj && wfj.is<JsonObject>()) {
+      const String ssid = wfj["ssid"] | "";
+      const String pass = wfj["pass"] | ""; // empty = keep current / open network
+      if (ssid.length()) wifi_->applyCredentials(ssid, pass); // apply-with-revert (§8.1)
+      const bool ap = wfj["ap_mode"] | cfg_->wifi().ap_mode;
+      if (ap != cfg_->wifi().ap_mode) wifi_->setMode(ap);
+    }
+
+    req->send(200, "application/json", changed ? "{\"ok\":true}" : "{\"ok\":true,\"note\":\"no changes\"}");
+  }, nullptr, onBody);
+
+  // ---- /api/cameras (drives UI canvas sizing; DESIGN.md §3.3) ----
+  server.on(AsyncURIMatcher::exact("/api/cameras"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    JsonDocument doc;
+    JsonObject c = doc.to<JsonObject>();
+    if (cam_) {
+      const auto& caps = cam_->caps();
+      c["name"] = caps.name;
+      c["width"] = caps.width;
+      c["height"] = caps.height;
+      c["max_fps"] = caps.max_fps;
+      c["push_source"] = caps.push_source;
+      c["actual_fps"] = cam_->actualFps();
+    } else {
+      c["error"] = "no camera backend";
+    }
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  // ---- /api/events (webhook log ring) ----
+  server.on(AsyncURIMatcher::exact("/api/events"), HTTP_GET, [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    size_t limit = 64;
+    const auto p = req->getParam("limit");
+    if (p && p->value().toInt() > 0) limit = min((size_t)p->value().toInt(), WebhookEngine::LOG_CAP);
+    static LogEntry entries[WebhookEngine::LOG_CAP]; // single-user assumption
+    const size_t n = hooks_->recentLog(entries, limit);
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (size_t i = 0; i < n; i++) {
+      JsonObject e = arr.add<JsonObject>();
+      e["ts_uptime_ms"] = entries[i].ts_uptime_ms;
+      e["rule_id"] = entries[i].rule_id.c_str();
+      e["event"] = entries[i].event.c_str();
+      e["ok"] = entries[i].ok;
+      e["detail"] = entries[i].detail.c_str();
+    }
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  // ---- WebSocket live stream (DESIGN.md §4.4) ----
+  static AsyncWebSocket wsLive("/ws/live");
+  g_wsLive = &wsLive;
+  // v3: authentication happens at the HTTP handshake stage. Returning false
+  // yields a plain 401 before any socket is opened — cleaner than connecting
+  // and then closing with 1008 (v2 style). Browsers can't set headers on WS
+  // handshakes, so ?token=... is accepted as well.
+  wsLive.handleHandshake([this](AsyncWebServerRequest* req) -> bool {
+    const auto& sys = cfg_->system();
+    if (!sys.auth_enabled || sys.token[0] == '\0') return true;
+    String tok;
+    const auto p = req->getParam("token");
+    if (p && p->value().length()) tok = p->value();
+    else {
+      const String h = req->header("Authorization");
+      if (h.startsWith("Bearer ")) tok = h.substring(7);
+    }
+    return tok.length() > 0 && tok == sys.token;
+  });
+  server.addHandler(&wsLive);
+
+  xTaskCreatePinnedToCore(broadcasterTask, "ws_bcast", 6144, this, 2, nullptr, 1);
+  httpd.begin();
+}
+
+void WebServer::broadcasterTask(void* arg) {
+  auto* self = static_cast<WebServer*>(arg);
+  static uint8_t outbuf[FW_ENVELOPE_SIZE + MAX_PIXELS * sizeof(uint16_t)];
+
+  for (;;) {
+    vTaskDelay(20); // ~50 fps broadcast cap; slow clients drop frames by design
+    if (!g_wsLive || g_wsLive->count() == 0) continue; // no listeners: skip the copy entirely
+    uint16_t w = 0, h = 0;
+    FrameHub::Stats st{};
+    if (!self->hub_->acquire(reinterpret_cast<uint16_t*>(outbuf + FW_ENVELOPE_SIZE), w, h, st)) continue;
+    const size_t npx = static_cast<size_t>(w) * h;
+    buildEnvelope(outbuf, w, h, self->hub_->generation(), st);
+
+    // v3 broadcast: one shared buffer enqueued to every client under the
+    // library's internal lock (no manual list iteration / lifetime issues).
+    const size_t len = FW_ENVELOPE_SIZE + npx * sizeof(uint16_t);
+    const AsyncWebSocketSharedBuffer buf = std::make_shared<std::vector<uint8_t>>(outbuf, outbuf + len);
+    const auto status = g_wsLive->binaryAll(buf);
+    if (status != AsyncWebSocket::ENQUEUED) self->ws_drops_++; // some client(s) dropped it
+  }
+}

@@ -182,10 +182,12 @@ EN/CHIP_PU must never float (dev boards provide a pull-up + button).
 ### 3.1 Toolchain
 
 - PlatformIO, `platform = espressif32`, `board = esp32dev`,
-  `framework = espidf` (ESP-IDF 5.x), C11.
-- Components: `esp_http_server` (REST), `esp_websocket_server` (WS),
-  `Preferences` (NVS config), native SPI/I²C drivers, `esp_timer`,
-  LittleFS (`esp_littlefs`) for UI assets, mDNS, SNTP.
+  `framework = arduino` (arduino-esp32 core; FreeRTOS underneath, so the task
+  model in §3.2 maps 1:1 onto FreeRTOS tasks).
+- External dependencies (PlatformIO registry, version-pinned in
+  platformio.ini): `esp32async/ESPAsyncWebServer` (REST + WebSocket) and
+  `bblanchon/ArduinoJson`. Everything else — `Preferences` (NVS), SPI/Wire,
+  LittleFS, mDNS, SNTP, HTTPClient — ships with the arduino-esp32 core.
 - Source files carry `// SPDX-License-Identifier: MIT` headers.
 
 ### 3.2 Task model
@@ -275,7 +277,7 @@ typedef struct camera_backend {
   continuous frame mode (`FRAME_MODE`), frame-rate divisor register,
   emissivity/offset per config.
 - SPI master, mode 0; read frames as a byte stream and combine MSB-first
-  `uint16` pairs in software (portable across ESP-IDF transfer widths; the
+  `uint16` pairs in software (portable across core transfer widths; the
   module's word framing is a master-side convention).
 - Header auto-detect + CRC validation per §2.1; `flags.crc_error` on the wire
   reflects it.
@@ -360,9 +362,9 @@ own `performance.now()` for user-facing time; the two bases never mix.
 | `/api/snapshot` | GET | latest frame stats + meta; `?full=1` appends the full canonical matrix; `?grid=WxH` downsampled matrix |
 | `/api/status` | GET | uptime, heap, WiFi RSSI, fps target/actual, frames rx/dropped, CRC errors, rule states, reset cause |
 | `/api/history` | GET | ring-buffer history (metric, limit) for sparklines |
-| `/api/rules` | GET/POST | list / create rules |
-| `/api/rules/:id` | GET/PUT/DELETE | read / replace / remove a rule |
-| `/api/rules/:id/test` | POST | fire a synthetic test event to the rule's webhook |
+| `/api/rules` | GET/POST | list rules (GET), or fetch one with `?id=`; create via POST |
+| `/api/rules?id=…` | PUT/DELETE | replace / remove a rule |
+| `/api/rules/test?id=…` | POST | fire a synthetic test event to the rule's webhook |
 | `/api/config` | GET/PUT | fps, check cadence, emissivity, offset corr, units (presentation hint), WiFi, token, hostname |
 | `/api/cameras` | GET | active backend caps (drives UI canvas sizing) |
 | `/api/events` | GET | webhook event log ring buffer |
@@ -370,6 +372,9 @@ own `performance.now()` for user-facing time; the two bases never mix.
 
 All `/api/*` and WS require `Authorization: Bearer <token>` when a token is
 configured (default: none, LAN-first — see §8).
+
+> Note: ESPAsyncWebServer v3 has no `:id` wildcard routes (URI matching is
+> exact/prefix/regex only), so rule identity travels as a query parameter.
 
 ---
 
@@ -391,7 +396,7 @@ configured (default: none, LAN-first — see §8).
   "fire_on_resolve": true,         // send RESOLVE webhook when dropping ≤ lo
   "webhook": {
     "url": "http://host/api/shutdown",
-    "method": "POST",              // GET|POST|PUT|PATCH|DELETE|HEAD
+    "method": "POST",              // v1: GET|POST|PUT|PATCH (core HTTPClient has no DELETE/HEAD)
     "body_template": "{\"temp\": {{value}} ...}",  // optional; empty = default schema
     "headers": { "Authorization": "Bearer …" }      // optional
   }
@@ -458,17 +463,16 @@ none is given: the standard JSON schema below). Placeholders:
 | `{{metric}}`, `{{value}}` | metric name and observed canonical value (rendered in the configured display unit for human-facing templates; raw canonical in the default schema) |
 | `{{threshold_hi}}`, `{{threshold_lo}}` | rule thresholds |
 | `{{max}}`, `{{min}}`, `{{mean}}` | full-frame canonical stats |
-| `{{frame_index}}`, `{{ts_uptime}}`, `{{ts_epoch}}` | frame/wall-clock context |
+| `{{frame_index}}`, `{{ts_uptime_ms}}`, `{{ts_epoch_s}}` | frame/wall-clock context |
 | `{{roi}}` | normalized ROI as entered |
 
-GET/HEAD send no body (embed query parameters in the URL itself). Templates
-are escaped per content type; unknown placeholders render empty and are
-rejected at validation time.
+GET requests send no body (embed query parameters in the URL itself).
+Unknown placeholders render empty.
 
 ### 6.3 Delivery
 
-- Bounded per-rule queue (default depth 4, drop-oldest with overflow counter
-  exposed in `/api/status`).
+- Bounded global queue (depth 8, drop-oldest with overflow counter exposed in
+  `/api/status`).
 - Retry with exponential backoff (default 3 attempts: 1 s, 5 s, 30 s),
   connect/read timeouts (5 s / 10 s).
 - `https://` supported via esp-tls (heap cost noted; HTTP recommended on LAN).
@@ -593,15 +597,16 @@ firewatch/
 ├── README.md            # overview, wiring, quickstart
 ├── DESIGN.md            # this document
 ├── .gitignore
-├── firmware/            # PlatformIO project (espidf, C11)
+├── firmware/            # PlatformIO project (arduino framework)
 │   ├── platformio.ini
 │   ├── partitions.csv
-│   ├── sdkconfig.defaults
 │   ├── src/
-│   │   ├── main.c
-│   │   ├── camera/      # backend_i.h, backend_mi48.c, backend_registry.c
-│   │   ├── core/        # framehub, snapshot_store, rules, webhooks
-│   │   ├── web/         # http server, ws, REST handlers, JSON
+│   │   ├── fw.h         # pin map + shared constants (strapping analysis)
+│   │   ├── main.cpp     # boot + task map
+│   │   ├── camera/      # backend_i.h (interface), mi48.{h,cpp}
+│   │   ├── core/        # framehub, history, rules, webhooks
+│   │   ├── net/         # wifi_manager, device_ui (LED + button)
+│   │   ├── web/         # ESPAsyncWebServer front end + REST handlers
 │   │   └── config/      # NVS schema, defaults, validation
 │   └── data/            # web UI assets (LittleFS image)
 └── docs/                # supplementary docs (bring-up notes, etc.)
@@ -630,4 +635,5 @@ firewatch/
 - ESP32 Series Datasheet v5.3: https://www.espressif.com/sites/default/files/documentation/esp32_datasheet_en.pdf
 - ESP32-WROOM-32 Datasheet v3.8: https://www.espressif.com/sites/default/files/documentation/esp32-wroom-32_datasheet_en.pdf
 - ESP32 TRM v5.9: https://www.espressif.com/sites/default/files/documentation/esp32_technical_reference_manual_en.pdf
-- ESP-IDF: esp_http_server, esp_websocket_server, esp_littlefs, NVS, mDNS, SNTP
+- ESPAsyncWebServer (ESP32Async fork): https://github.com/ESP32Async/ESPAsyncWebServer
+- ArduinoJson: https://arduinojson.org/

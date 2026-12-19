@@ -1,0 +1,49 @@
+#pragma once
+// SPDX-License-Identifier: MIT
+// FireWatch — camera backend abstraction (DESIGN.md §3.3).
+//
+// Contract: every backend normalizes sensor-specific raw data into the
+// canonical form (uint16, Kelvin x 10) inside readFrame(). The pipeline,
+// rule engine, wire protocol and UI never learn which sensor is attached.
+
+#include <Arduino.h>
+
+struct CameraCaps {
+  const char* name;      // "mi48", later "mlx90640", ...
+  uint16_t width;        // pixels, horizontal
+  uint16_t height;       // pixels, vertical
+  float max_fps;         // sensor maximum frame rate
+  bool push_source;      // true = D_READY-driven (MI48), false = polled (MLX90640-style)
+};
+
+struct BackendCfg {
+  float fps_target = 25.0f;
+  float emissivity = 0.95f;   // 0..1, applied if the sensor supports it
+  float offset_corr_c = 0.0f; // whole-frame offset in deg C, applied if supported
+  int header_mode = 0;        // MI48-specific: 0 auto / 1 force on / -1 force off (ignored by others)
+};
+
+class ThermalBackend {
+public:
+  virtual ~ThermalBackend() = default;
+
+  // Bring the sensor up and start continuous streaming. Non-blocking after
+  // return; frames become available via readFrame().
+  virtual bool begin(const BackendCfg& cfg) = 0;
+  virtual void end() {}
+
+  // Best-effort frame rate selection (sensor may quantize, e.g. divisors).
+  virtual bool setFps(float fps) = 0;
+
+  // Wait up to timeout_ms for the next frame and copy width*height canonical
+  // values into out (row-major). Returns false on timeout or sensor error.
+  virtual bool readFrame(uint16_t* out, uint32_t timeout_ms) = 0;
+
+  // Actual achieved frame rate after quantization (e.g. divisor rounding).
+  virtual float actualFps() const { return 0.0f; }
+
+  virtual const CameraCaps& caps() const = 0;
+};
+
+// Registry / factory (DESIGN.md §3.3). v1: MI48 only.
+ThermalBackend* createBackend();

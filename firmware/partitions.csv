@@ -1,0 +1,9 @@
+# FireWatch partition table — 4 MB flash (ESP32-WROOM-32 dev boards)
+# Single factory app + LittleFS storage for the web UI. OTA is roadmap
+# (otadata is kept so adding it later needs no repartitioning).
+# App partitions must be 64 KB aligned (0x10000) on ESP32.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xE000,   0x2000,
+factory,  app,  factory, 0x10000,  0x1B0000,
+spiffs,   data, spiffs,  0x1C0000, 0x240000,

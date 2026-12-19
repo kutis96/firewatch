@@ -1,12 +1,6 @@
 # PlatformIO
 .pio/
 
-# ESP-IDF generated
-firmware/CMakeLists.txt
-firmware/sdkconfig
-firmware/sdkconfig.old
-firmware/dependencies.lock
-
 # Editor / OS
 .vscode/
 .idea/

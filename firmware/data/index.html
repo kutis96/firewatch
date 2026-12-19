@@ -1,0 +1,152 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FireWatch</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>🔥 FireWatch</h1>
+  <nav id="tabs">
+    <button data-tab="live" class="active">Live</button>
+    <button data-tab="rules">Rules</button>
+    <button data-tab="config">Config</button>
+    <button data-tab="events">Events</button>
+  </nav>
+  <div id="netbadge" title="network state"></div>
+</header>
+
+<main>
+  <!-- ================= LIVE ================= -->
+  <section id="tab-live" class="tab active">
+    <div class="row">
+      <canvas id="view" width="640" height="496"></canvas>
+      <div class="side">
+        <h2>Stats</h2>
+        <table id="statstable">
+          <tr><td>Max</td><td id="st-max">–</td></tr>
+          <tr><td>Min</td><td id="st-min">–</td></tr>
+          <tr><td>Mean</td><td id="st-mean">–</td></tr>
+          <tr><td>FPS (recv)</td><td id="st-fps">–</td></tr>
+          <tr><td>Dropped</td><td id="st-drops">0</td></tr>
+        </table>
+        <h2>Display</h2>
+        <label>Palette
+          <select id="palette">
+            <option value="ironbow" selected>Ironbow</option>
+            <option value="jet">Jet</option>
+            <option value="gray">Grayscale</option>
+          </select>
+        </label>
+        <label>Range
+          <select id="rangemode">
+            <option value="auto" selected>Auto (per frame)</option>
+            <option value="fixed">Fixed</option>
+          </select>
+        </label>
+        <div id="fixedrange" class="hidden">
+          <label>Min °C <input type="number" id="rmin" value="20" step="1"></label>
+          <label>Max °C <input type="number" id="rmax" value="150" step="1"></label>
+        </div>
+        <p class="hint">Raw thermal frames over WebSocket; the browser does all colorizing. Dropped frames are by design (latest wins).</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= RULES ================= -->
+  <section id="tab-rules" class="tab">
+    <h2>Thermal rules</h2>
+    <p class="hint">Thresholds are entered in °C. Hysteresis: alarm at <b>hi</b>, resolve below <b>lo</b>. Dwell filters glitches; cooldown bounds re-fires.</p>
+    <ul id="rulelist"></ul>
+
+    <h2 id="ruleform-title">New rule</h2>
+    <form id="ruleform" class="grid">
+      <input type="hidden" id="rf-id">
+      <label>Name <input id="rf-name" required placeholder="GPU connector max temp"></label>
+      <label>Metric
+        <select id="rf-metric"><option value="max" selected>Max in ROI</option><option value="mean">Mean in ROI</option></select>
+      </label>
+      <fieldset class="span2">
+        <legend>ROI (percent of frame)</legend>
+        <div class="row4">
+          <label>X %<input type="number" id="rf-roix" value="0" min="0" max="100"></label>
+          <label>Y %<input type="number" id="rf-roiy" value="0" min="0" max="100"></label>
+          <label>W %<input type="number" id="rf-roiw" value="100" min="1" max="100"></label>
+          <label>H %<input type="number" id="rf-roih" value="100" min="1" max="100"></label>
+        </div>
+      </fieldset>
+      <label>Alarm at (°C) <input type="number" id="rf-hi" value="85" step="0.5" required></label>
+      <label>Resolve below (°C) <input type="number" id="rf-lo" value="80" step="0.5" required></label>
+      <label>Dwell (ms) <input type="number" id="rf-dwell" value="500" min="10" max="60000"></label>
+      <label>Cooldown (s) <input type="number" id="rf-cool" value="60" min="1" max="3600"></label>
+      <label class="check"><input type="checkbox" id="rf-resolve" checked> Fire resolve webhook</label>
+      <fieldset class="span2">
+        <legend>Webhook</legend>
+        <div class="row4">
+          <label class="grow">URL <input id="rf-url" required placeholder="http://host/api/shutdown"></label>
+          <label>Method
+            <select id="rf-method"><option selected>POST</option><option>GET</option><option>PUT</option><option>PATCH</option></select>
+          </label>
+        </div>
+        <label class="grow">Body template (optional — {{value}}, {{rule_id}}, {{event}}, {{device_id}}, …)
+          <textarea id="rf-body" rows="2" placeholder='{"temp": {{value}}}'></textarea>
+        </label>
+        <label class="grow">Extra headers, one per line: Name: value
+          <textarea id="rf-headers" rows="2" placeholder="Authorization: Bearer …"></textarea>
+        </label>
+      </fieldset>
+      <div class="span2 actions">
+        <button type="submit" id="rf-save">Save rule</button>
+        <button type="button" id="rf-test">Test webhook</button>
+        <button type="button" id="rf-cancel" class="hidden">Cancel edit</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- ================= CONFIG ================= -->
+  <section id="tab-config" class="tab">
+    <h2>System</h2>
+    <form id="sysform" class="grid">
+      <label>Hostname (mDNS) <input id="cf-host" value="firewatch"></label>
+      <label>FPS target <input type="number" id="cf-fps" value="25" min="1" max="30" step="0.5"></label>
+      <label>Check interval (ms) <input type="number" id="cf-chk" value="500" min="50" max="60000"></label>
+      <label>Emissivity <input type="number" id="cf-emis" value="0.95" step="0.01" min="0.01" max="1"></label>
+      <label>Offset correction (°C) <input type="number" id="cf-off" value="0" step="0.5"></label>
+      <label>LED GPIO <input type="number" id="cf-ledgpio" value="2" min="0" max="39"></label>
+      <label class="check"><input type="checkbox" id="cf-ledlow"> LED active-low</label>
+      <label class="check"><input type="checkbox" id="cf-authen"> Require API token</label>
+      <label>Bearer token (leave empty to keep) <input id="cf-token" placeholder="••••"></label>
+      <div class="actions"><button type="submit">Save system config</button><span id="sysmsg" class="msg"></span></div>
+    </form>
+
+    <h2>Network</h2>
+    <p id="netstate" class="hint"></p>
+    <form id="wifiform" class="grid">
+      <label>WiFi SSID (2.4 GHz) <input id="wf-ssid" placeholder="MyRouter"></label>
+      <label>Password (empty = keep current / open net) <input type="password" id="wf-pass" placeholder="••••"></label>
+      <div class="actions">
+        <button type="submit">Apply WiFi</button>
+        <button type="button" id="modebtn">Switch network mode</button>
+        <span id="wifimsg" class="msg"></span>
+      </div>
+    </form>
+    <p class="hint">Applying new credentials is done with revert-on-failure. Switching to AP mode makes the device self-host (portable use). The GPIO13 button: hold 3 s = WiFi reset, hold 10 s = factory reset.</p>
+  </section>
+
+  <!-- ================= EVENTS ================= -->
+  <section id="tab-events" class="tab">
+    <h2>Webhook events</h2>
+    <div class="actions"><button id="ev-refresh">Refresh</button><span class="hint">In-RAM ring buffer (last 64).</span></div>
+    <table id="eventtable">
+      <thead><tr><th>t (s)</th><th>rule</th><th>event</th><th>ok</th><th>detail</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

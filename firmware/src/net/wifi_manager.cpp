@@ -3,19 +3,33 @@
 #include "fw_log.h"
 
 #include <ESPmDNS.h>
+#include <Network.h> // Network.macAddress() -> esp_base_mac_addr_get (stable, never all-zero)
+#include <esp_event.h>
 #include <esp_system.h> // esp_restart()
+#include <esp_wifi.h>   // WIFI_EVENT, wifi_event_sta_disconnected_t
 #include <time.h>
 
 namespace {
 String macSuffix() {
-  const String mac = WiFi.macAddress(); // AA:BB:CC:DD:EE:FF
+  // WiFi.macAddress() returns all zeroes before any connection exists (known
+  // core bug); the Network manager reads the eFuse base MAC directly.
+  String mac = Network.macAddress(); // AA:BB:CC:DD:EE:FF
   String s = mac.substring(mac.lastIndexOf(':') + 1);
   s.toLowerCase(); // in-place; returns void on the core String class
   return s;
 }
 
 void startMdns(const char* host) {
-  if (MDNS.begin(host)) MDNS.addService("http", "tcp", 80);
+  // Idempotent: called from several paths (AP enter, STA connect, apply
+  // success). Re-adding the service logs "Service already exists".
+  static bool begun = false;
+  static bool service_added = false;
+  if (!begun) {
+    if (!MDNS.begin(host)) return; // not ready yet: retry on next call
+    begun = true;
+  }
+  if (service_added) return;
+  service_added = MDNS.addService("http", "tcp", 80);
 }
 
 void startSntp() {
@@ -29,6 +43,29 @@ uint32_t retryDelay(int attempt) {
   for (int i = 1; i < attempt && d < 30000; i++) d *= 2;
   if (d > 30000) d = 30000; // std::min needs identical types; clamp manually
   return d;
+}
+
+// esp_wifi reason codes for WIFI_EVENT_STA_DISCONNECTED — the difference
+// between "wrong password" and "AP not visible" is otherwise invisible.
+const char* staDisconnectReason(uint8_t r) {
+  switch (r) {
+    case 201: return "AUTH_EXPIRE";
+    case 202: return "AUTH_LEAVE";
+    case 205: return "ASSOC_FAIL";
+    case 206: return "ASSOC_RESP_TIMEOUT";
+    case 208: return "HANDSHAKE_TIMEOUT (WPA3/enterprise?)";
+    case 209: return "UNAUTH - wrong password?";
+    case 210: return "AP_NOT_FOUND - SSID not visible?";
+    default:  return "other";
+  }
+}
+
+void fwWifiEventHandler(void* /*arg*/, esp_event_base_t base, int32_t id, void* data) {
+  if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED && data != nullptr) {
+    const auto* d = static_cast<const wifi_event_sta_disconnected_t*>(data);
+    FW_LOG(FW_L_WARN, "wifi", "STA disconnected: reason=%u (%s)",
+           (unsigned)d->reason, staDisconnectReason(d->reason));
+  }
 }
 } // namespace
 
@@ -45,6 +82,13 @@ const char* WifiManager::stateName(NetState s) {
 void WifiManager::begin(ConfigStore& cfg) {
   cfg_ = &cfg;
   ctl_sem_ = xSemaphoreCreateBinary();
+
+  // Surface the REAL reason for STA failures (auth vs. visibility vs.
+  // handshake). IDF event API: stable across core versions, gives us the
+  // disconnect reason struct that WiFi.onEvent() does not expose here.
+  esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                      &fwWifiEventHandler, nullptr, nullptr);
+
   xTaskCreatePinnedToCore(netctlTask, "netctl", 6144, this, 3, nullptr, 0);
 
   const auto& w = cfg.wifi();
@@ -62,16 +106,20 @@ void WifiManager::netctlTask(void* arg) {
   auto* self = static_cast<WifiManager*>(arg);
   int attempt = 0;
   for (;;) {
-    if (self->ctl_sem_) xSemaphoreTake(self->ctl_sem_, portMAX_DELAY);
+    // Finite wait: events (apply/setMode/reset) wake us immediately, but the
+    // task must also keep its ongoing duties on a ~1 Hz tick. A binary
+    // semaphore with portMAX_DELAY parks the task forever after the first
+    // event — that was the "no STA retries / no AP revert" bug.
+    if (self->ctl_sem_) xSemaphoreTake(self->ctl_sem_, pdMS_TO_TICKS(1000));
 
-    // PUT /api/config: apply-with-revert of new credentials (DESIGN.md §8.1).
-    if (self->have_pend_) {
-      self->have_pend_ = false;
-      self->doApplyCredentials();
+    // A synchronous apply is running in the web-task context: stand by so we
+    // don't race it with our own STA attempts.
+    if (self->applying_) {
+      delay(200);
       continue;
     }
 
-    // Live-switch request from setMode() / wifiReset().
+    // Live-switch request from setMode(true) / wifiReset().
     if (self->want_ap_) {
       self->want_ap_ = false;
       self->enterAp();
@@ -80,10 +128,15 @@ void WifiManager::netctlTask(void* arg) {
 
     const auto& w = self->cfg_->wifi();
     if (w.ap_mode || w.ssid[0] == '\0') {
-      self->enterAp(); // persistent AP mode: nothing to retry
-      delay(500);
+      // Persistent AP mode: re-assert only on transition — restarting softAP
+      // every tick would be disruptive. The 1 Hz tick keeps this loop alive.
+      if (self->state_ != NetState::AP_MODE) self->enterAp();
       continue;
     }
+
+    // Steady state: connected and nothing pending. Also catches a dropped
+    // link (state says OK but the radio is down) -> falls through to retry.
+    if (self->state_ == NetState::STA_OK && WiFi.status() == WL_CONNECTED) continue;
 
     // STA retry loop with backoff. Failure NEVER changes mode (DESIGN.md §8.1).
     if (self->tryConnectOnce(10000)) {
@@ -114,7 +167,10 @@ bool WifiManager::tryConnectOnce(uint32_t timeout_ms) {
 
   const uint32_t t0 = millis();
   while (millis() - t0 < timeout_ms) {
-    if (WiFi.status() == WL_CONNECTED) return true;
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFi.setSleep(false); // PS mode throttles STA TCP/WS throughput; this is a mains-powered monitor
+      return true;
+    }
     delay(100);
   }
   last_error_ = "no IP within timeout";
@@ -134,11 +190,14 @@ void WifiManager::enterAp() {
 
 void WifiManager::setMode(bool ap) {
   auto w = cfg_->wifi();
+  FW_LOG(FW_L_INFO, "wifi", "setMode(%d): current ap_mode=%d", (int)ap, (int)w.ap_mode);
   if (w.ap_mode == ap) return;
   w.ap_mode = ap;
-  cfg_->saveWifi(w);
-  want_ap_ = true; // netctl task applies it (or keeps retrying STA on next wake)
-  xSemaphoreGive(ctl_sem_);
+  const bool saved = cfg_->saveWifi(w);
+  FW_LOG(FW_L_INFO, "wifi", "setMode: saveWifi=%d -> ssid='%s' pass_len=%u ap_mode=%d",
+         (int)saved, w.ssid, (unsigned)strlen(w.pass), (int)w.ap_mode);
+  want_ap_ = ap; // true: netctl enters AP now. false: its STA branch takes over.
+  xSemaphoreGive(ctl_sem_); // wake it either way
 }
 
 void WifiManager::wifiReset() {
@@ -148,21 +207,29 @@ void WifiManager::wifiReset() {
   if (ctl_sem_) xSemaphoreGive(ctl_sem_);
 }
 
-void WifiManager::applyCredentials(const String& ssid, const String& pass) {
-  if (ssid.length() == 0 || ssid.length() > 32) return;
-  pend_ssid_ = ssid;
-  pend_pass_ = pass; // empty = open network / keep current
-  have_pend_ = true;
-  if (ctl_sem_) xSemaphoreGive(ctl_sem_);
-}
-
-void WifiManager::doApplyCredentials() {
+void WifiManager::applySync(const String& ssid, const String& pass) {
+  // SYNCHRONOUS provisioning (DESIGN.md §8.1 apply-with-revert): blocks the
+  // caller (web-task context) for up to ~10 s and logs every step in one
+  // place. No task hand-off, no pending flags — cause and effect in one thread.
+  if (ssid.length() == 0 || ssid.length() > 32) {
+    FW_LOG(FW_L_ERROR, "wifi", "APPLY REJECTED: ssid length %u (must be 1..32)", (unsigned)ssid.length());
+    return;
+  }
+  FW_LOG(FW_L_INFO, "wifi", "APPLY begin: ssid='%s' pass_len=%u pass='%s'",
+         ssid.c_str(), (unsigned)pass.length(), pass.c_str());
+  {
+    const auto& cur = cfg_->wifi();
+    FW_LOG(FW_L_INFO, "wifi", "APPLY: currently stored ssid='%s' pass_len=%u ap_mode=%d", cur.ssid, (unsigned)strlen(cur.pass), (int)cur.ap_mode);
+  }
   const auto old = cfg_->wifi();
+  applying_ = true; // netctl stands by
+
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(cfg_->system().hostname);
   WiFi.persistent(false);
-  if (pend_pass_.length()) WiFi.begin(pend_ssid_.c_str(), pend_pass_.c_str());
-  else WiFi.begin(pend_ssid_.c_str());
+  FW_LOG(FW_L_INFO, "wifi", "APPLY: mode=WIFI_STA set; WiFi.begin('%s' %s)", ssid.c_str(), pass.length() ? "with pass" : "open");
+  if (pass.length()) WiFi.begin(ssid.c_str(), pass.c_str());
+  else WiFi.begin(ssid.c_str());
 
   const uint32_t t0 = millis();
   bool ok = false;
@@ -170,26 +237,40 @@ void WifiManager::doApplyCredentials() {
     if (WiFi.status() == WL_CONNECTED) { ok = true; break; }
     delay(100);
   }
+  if (ok) WiFi.setSleep(false); // PS mode throttles STA TCP/WS throughput
+  FW_LOG(FW_L_INFO, "wifi", "APPLY: poll ended after %lu ms ok=%d wifi_status=%u",
+         (unsigned long)(millis() - t0), (int)ok, (unsigned)WiFi.status());
 
   if (ok) {
-    auto nw = old;
-    strncpy(nw.ssid, pend_ssid_.c_str(), sizeof(nw.ssid) - 1);
+    WifiConfig nw{};
+    strncpy(nw.ssid, ssid.c_str(), sizeof(nw.ssid) - 1);
     nw.ssid[sizeof(nw.ssid) - 1] = '\0';
-    if (pend_pass_.length()) {
-      strncpy(nw.pass, pend_pass_.c_str(), sizeof(nw.pass) - 1);
+    if (pass.length()) {
+      strncpy(nw.pass, pass.c_str(), sizeof(nw.pass) - 1);
       nw.pass[sizeof(nw.pass) - 1] = '\0';
     }
-    cfg_->saveWifi(nw); // commit only on success
+    const bool saved = cfg_->saveWifi(nw); // commit only on success
+    FW_LOG(FW_L_INFO, "wifi", "APPLY: SUCCESS saveWifi=%d -> now ssid='%s' pass_len=%u ip=%s rssi=%d",
+           (int)saved, cfg_->wifi().ssid, (unsigned)strlen(cfg_->wifi().pass),
+           WiFi.localIP().toString().c_str(), WiFi.RSSI());
     state_ = NetState::STA_OK;
     last_error_ = "";
     startMdns(cfg_->system().hostname);
     startSntp();
   } else {
     WiFi.disconnect(false, false);
-    if (state_ != NetState::AP_MODE) state_ = NetState::STA_CONNECTING; // keep old creds
     last_error_ = "new credentials failed - reverted";
-    FW_LOG(FW_L_WARN, "wifi", "new credentials for '%s' failed within 10 s - reverted to previous", pend_ssid_.c_str());
+    FW_LOG(FW_L_WARN, "wifi", "APPLY: FAIL within 10 s - reverting (old ap_mode=%d old_ssid='%s')",
+           (int)old.ap_mode, old.ssid);
+    // Restore the PREVIOUS actual state:
+    if (old.ap_mode || old.ssid[0] == '\0') {
+      enterAp(); // was AP mode: bring the AP back up now, don't strand STA
+    } else {
+      state_ = NetState::STA_CONNECTING; // netctl retry loop resumes with old creds
+    }
   }
+  applying_ = false;
+  FW_LOG(FW_L_INFO, "wifi", "APPLY end: state=%s", stateName(state_));
 }
 
 void WifiManager::factoryReset() {

@@ -343,8 +343,8 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     *r = nr;
     r->state = Rule::State::NORMAL; // config change: restart the state machine cleanly
     r->since_hi_ms = 0;
-    rules_->save();
-    req->send(200, "application/json", "{\"ok\":true}");
+    if (rules_->save()) req->send(200, "application/json", "{\"ok\":true}");
+    else req->send(500, "application/json", "{\"error\":\"nvs save failed\"}");
   }, nullptr, onBody);
 
   server.on(AsyncURIMatcher::exact("/api/rules"), HTTP_DELETE, [this, guard](AsyncWebServerRequest* req) {
@@ -421,7 +421,17 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     if (wfj && wfj.is<JsonObject>()) {
       const String ssid = wfj["ssid"] | "";
       const String pass = wfj["pass"] | ""; // empty = keep current / open network
-      if (ssid.length()) wifi_->applyCredentials(ssid, pass); // apply-with-revert (§8.1)
+      if (ssid.length()) {
+        FW_LOG(FW_L_INFO, "web", "PUT /api/config: wifi apply requested ssid='%s' pass_set=%d",
+               ssid.c_str(), (int)(pass.length() > 0));
+        // SYNCHRONOUS: blocks this handler until the attempt resolves (<= ~10 s).
+        // The phone's connection to the AP will drop while mode=WIFI_STA; that is expected.
+        wifi_->applySync(ssid, pass); // apply-with-revert (§8.1)
+        FW_LOG(FW_L_INFO, "web", "PUT /api/config: wifi apply returned; state=%s last_err='%s'",
+               WifiManager::stateName(wifi_->state()), wifi_->lastError().c_str());
+      } else {
+        FW_LOG(FW_L_WARN, "web", "PUT /api/config: wifi block without ssid - ignored");
+      }
       const bool ap = wfj["ap_mode"] | cfg_->wifi().ap_mode;
       if (ap != cfg_->wifi().ap_mode) wifi_->setMode(ap);
     }

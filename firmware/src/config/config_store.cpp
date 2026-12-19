@@ -1,10 +1,60 @@
 // SPDX-License-Identifier: MIT
 #include "config_store.h"
+#include "fw_log.h"
 
 namespace {
 constexpr const char* NS_SYSTEM = "fw";
-constexpr const char* NS_WIFI   = "wifi";
+constexpr const char* NS_WIFI   = "fwifi"; // was "wifi": renamed to rule out collision
+                                            // with the Arduino core's own persistent-WiFi store
+constexpr const char* NS_LEGACY_WIFI = "wifi";
 constexpr const char* NS_RULES  = "rules";
+
+// NOTE on core return semantics: Preferences::put* returns strlen(value)
+// (or 1) on SUCCESS and 0 on failure — the opposite of an `== 0` check, and
+// empty strings are indistinguishable from failure by return value. So: write
+// unconditionally (no short-circuit!) and verify success by key presence.
+bool writeSystem(Preferences& p, const SystemConfig& c) {
+  p.putString("host", c.hostname);
+  p.putUChar("ledgpio", c.led_gpio);
+  p.putBool("ledlow", c.led_active_low);
+  p.putBool("authen", c.auth_enabled);
+  p.putString("tok", c.token);
+  p.putFloat("fps", c.fps_target);
+  p.putULong("chkms", c.check_interval_ms);
+  p.putULong("chkn", c.check_every_frames);
+  p.putFloat("emis", c.emissivity);
+  p.putFloat("offc", c.offset_corr_c);
+  p.putInt("hdrmode", c.mi48_header_mode);
+  p.putULong("spihz", c.mi48_spi_hz);
+  p.putInt("rdypoll", c.mi48_ready_poll);
+  return p.isKey("host") && p.isKey("ledgpio") && p.isKey("ledlow") &&
+         p.isKey("authen") && p.isKey("tok") && p.isKey("fps") &&
+         p.isKey("chkms") && p.isKey("chkn") && p.isKey("emis") &&
+         p.isKey("offc") && p.isKey("hdrmode") && p.isKey("spihz") &&
+         p.isKey("rdypoll");
+}
+
+bool writeWifi(Preferences& p, const WifiConfig& w) {
+  p.putString("ssid", w.ssid);
+  p.putString("pass", w.pass);
+  p.putBool("apmode", w.ap_mode);
+  return p.isKey("ssid") && p.isKey("pass") && p.isKey("apmode");
+}
+
+// Self-heal one string key: absent, or stored longer than our buffer (older
+// schema / foreign content in the same namespace) -> reset it to the default.
+void healStr(Preferences& p, const char* ns, const char* key, size_t cap, const char* def) {
+  if (!p.isKey(key)) {
+    p.putString(key, def);
+    return;
+  }
+  const size_t len = p.getStringLength(key); // includes NUL (core convention)
+  if (len > cap) {
+    FW_LOG(FW_L_WARN, "cfg", "%s.%s stored %u bytes > buffer %u - resetting to default", ns, key, (unsigned)len, (unsigned)cap);
+    p.putString(key, def);
+  }
+}
+
 } // namespace
 
 void ConfigStore::clamp(SystemConfig& c) {
@@ -24,15 +74,57 @@ void ConfigStore::clamp(SystemConfig& c) {
 }
 
 void ConfigStore::load() {
+  // Forensics: dump whatever lives in the legacy "wifi" namespace (the name
+  // the Arduino core's persistent WiFi store may use) — evidence for whether
+  // it ever cross-contaminated our store. Read-only observation; we never
+  // write there.
+  {
+    Preferences legacy;
+    if (legacy.begin(NS_LEGACY_WIFI, true)) {
+      const bool has_ssid = legacy.isKey("ssid");
+      const bool has_pass = legacy.isKey("pass");
+      const bool has_ap   = legacy.isKey("apmode");
+      FW_LOG(FW_L_INFO, "cfg", "legacy 'wifi' ns: ssid=%d pass=%d apmode=%d",
+             (int)has_ssid, (int)has_pass, (int)has_ap);
+      legacy.end();
+    }
+  }
+
+  // Read-WRITE open: creates the namespace on a fresh flash instead of
+  // failing NOT_FOUND (read-only opens require it to already exist).
   Preferences p;
-  if (!p.begin(NS_SYSTEM, true)) return; // NVS unavailable: run on defaults
+  if (!p.begin(NS_SYSTEM, false)) return; // NVS itself unavailable: run on defaults
+
+  // Self-heal every key against the current schema's defaults. Covers fresh
+  // flashes, older schemas, and foreign content sharing this namespace —
+  // after this block all reads below are guaranteed to find their keys.
+  {
+    SystemConfig d{};
+    clamp(d);
+    healStr(p, NS_SYSTEM, "host", sizeof(system_.hostname), d.hostname);
+    if (!p.isKey("ledgpio")) p.putUChar("ledgpio", d.led_gpio);
+    if (!p.isKey("ledlow"))  p.putBool("ledlow", d.led_active_low);
+    if (!p.isKey("authen"))  p.putBool("authen", d.auth_enabled);
+    healStr(p, NS_SYSTEM, "tok", sizeof(system_.token), d.token);
+    if (!p.isKey("fps"))     p.putFloat("fps", d.fps_target);
+    if (!p.isKey("chkms"))   p.putULong("chkms", d.check_interval_ms);
+    if (!p.isKey("chkn"))    p.putULong("chkn", d.check_every_frames);
+    if (!p.isKey("emis"))    p.putFloat("emis", d.emissivity);
+    if (!p.isKey("offc"))    p.putFloat("offc", d.offset_corr_c);
+    if (!p.isKey("hdrmode")) p.putInt("hdrmode", d.mi48_header_mode);
+    if (!p.isKey("spihz"))   p.putULong("spihz", d.mi48_spi_hz);
+    if (!p.isKey("rdypoll")) p.putInt("rdypoll", d.mi48_ready_poll);
+  }
+
   system_.hostname[0] = '\0';
   p.getString("host", system_.hostname, sizeof(system_.hostname));
+  FW_LOG(FW_L_INFO, "cfg", "NVS fw.host='%s'", system_.hostname); // dev: NVS content visibility
   system_.led_gpio      = static_cast<uint8_t>(p.getUChar("ledgpio", 2));
   system_.led_active_low = p.getBool("ledlow", false);
   system_.auth_enabled   = p.getBool("authen", false);
   system_.token[0]       = '\0';
   p.getString("tok", system_.token, sizeof(system_.token));
+  FW_LOG(FW_L_INFO, "cfg", "NVS fw.tok_set=%d (len %u)", (int)(system_.token[0] != '\0'), (unsigned)strlen(system_.token));
   system_.fps_target         = p.getFloat("fps", 25.0f);
   system_.check_interval_ms  = static_cast<uint32_t>(p.getULong("chkms", 500));
   system_.check_every_frames = static_cast<uint32_t>(p.getULong("chkn", 0));
@@ -45,11 +137,22 @@ void ConfigStore::load() {
   p.end();
 
   Preferences w;
-  if (!w.begin(NS_WIFI, true)) return;
+  if (!w.begin(NS_WIFI, false)) return;
+  {
+    WifiConfig d{};
+    healStr(w, NS_WIFI, "ssid", sizeof(wifi_.ssid), d.ssid);
+    healStr(w, NS_WIFI, "pass", sizeof(wifi_.pass), d.pass);
+    if (!w.isKey("apmode")) w.putBool("apmode", d.ap_mode);
+  }
+
   wifi_.ssid[0] = '\0';
   w.getString("ssid", wifi_.ssid, sizeof(wifi_.ssid));
+  FW_LOG(FW_L_INFO, "cfg", "NVS wifi.ssid='%s'", wifi_.ssid); // dev: NVS content visibility
   wifi_.pass[0] = '\0';
   w.getString("pass", wifi_.pass, sizeof(wifi_.pass));
+  // Dev-phase dump (bring-up): lets us compare the stored credential against
+  // what was typed in the UI. Remove before shipping if that matters.
+  FW_LOG(FW_L_INFO, "cfg", "NVS wifi.pass len=%u value='%s'", (unsigned)strlen(wifi_.pass), wifi_.pass);
   wifi_.ap_mode = w.getBool("apmode", false);
   w.end();
 }
@@ -58,39 +161,41 @@ bool ConfigStore::saveSystem(const SystemConfig& c) {
   SystemConfig cc = c;
   clamp(cc);
   Preferences p;
-  if (!p.begin(NS_SYSTEM, true)) return false;
-  bool ok = p.putString("host", cc.hostname) == 0 &&
-            p.putUChar("ledgpio", cc.led_gpio) == 0 &&
-            p.putBool("ledlow", cc.led_active_low) == 0 &&
-            p.putBool("authen", cc.auth_enabled) == 0 &&
-            p.putString("tok", cc.token) == 0 &&
-            p.putFloat("fps", cc.fps_target) == 0 &&
-            p.putULong("chkms", cc.check_interval_ms) == 0 &&
-            p.putULong("chkn", cc.check_every_frames) == 0 &&
-            p.putFloat("emis", cc.emissivity) == 0 &&
-            p.putFloat("offc", cc.offset_corr_c) == 0 &&
-            p.putInt("hdrmode", cc.mi48_header_mode) == 0 &&
-            p.putULong("spihz", cc.mi48_spi_hz) == 0 &&
-            p.putInt("rdypoll", cc.mi48_ready_poll) == 0;
+  if (!p.begin(NS_SYSTEM, false)) return false;
+  const bool ok = writeSystem(p, cc);
   p.end();
   if (ok) system_ = cc;
   return ok;
 }
 
 bool ConfigStore::saveWifi(const WifiConfig& w) {
+  FW_LOG(FW_L_INFO, "cfg", "saveWifi WRITE: ns='%s' ssid='%s' pass_len=%u ap_mode=%d",
+         NS_WIFI, w.ssid, (unsigned)strlen(w.pass), (int)w.ap_mode);
   Preferences p;
-  if (!p.begin(NS_WIFI, true)) return false;
-  bool ok = p.putString("ssid", w.ssid) == 0 &&
-            p.putString("pass", w.pass) == 0 &&
-            p.putBool("apmode", w.ap_mode) == 0;
+  if (!p.begin(NS_WIFI, false)) { FW_LOG(FW_L_ERROR, "cfg", "saveWifi: begin FAILED"); return false; }
+  const bool ok = writeWifi(p, w);
+  // Read-back verification: prove what NVS actually holds after the write.
+  char v_ssid[sizeof(wifi_.ssid)] = {0};
+  char v_pass[sizeof(wifi_.pass)] = {0};
   p.end();
+  Preferences v;
+  if (v.begin(NS_WIFI, true)) {
+    v.getString("ssid", v_ssid, sizeof(v_ssid));
+    v.getString("pass", v_pass, sizeof(v_pass));
+    v.end();
+    FW_LOG(FW_L_INFO, "cfg", "saveWifi VERIFY: ns='%s' ssid='%s' pass_len=%u ok=%d",
+           NS_WIFI, v_ssid, (unsigned)strlen(v_pass), (int)ok);
+  }
   if (ok) wifi_ = w;
   return ok;
 }
 
 void ConfigStore::wifiReset() {
+  FW_LOG(FW_L_WARN, "cfg", "wifiReset: clearing namespace '%s'", NS_WIFI);
+  // Read-WRITE: nvs_erase_key needs a writable handle; read-only clear()
+  // would silently fail to delete anything.
   Preferences p;
-  if (p.begin(NS_WIFI, true)) {
+  if (p.begin(NS_WIFI, false)) {
     p.clear(); // credentials + ap_mode flag gone -> device boots into AP mode
     p.end();
   }
@@ -100,7 +205,7 @@ void ConfigStore::wifiReset() {
 void ConfigStore::factoryReset() {
   for (const char* ns : {NS_SYSTEM, NS_WIFI, NS_RULES}) {
     Preferences p;
-    if (p.begin(ns, true)) {
+    if (p.begin(ns, false)) {
       p.clear();
       p.end();
     }

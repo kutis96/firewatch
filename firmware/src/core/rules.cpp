@@ -111,21 +111,28 @@ void RulesStore::begin() {
 }
 
 bool RulesStore::loadFromNvs() {
+  // Read-WRITE open: creates the namespace on a fresh flash instead of
+  // failing NOT_FOUND (read-only opens require it to already exist).
   Preferences p;
-  if (!p.begin(NS_RULES, true)) return false;
-  const size_t len = p.getBytesLength("blob");
+  if (!p.begin(NS_RULES, false)) return false;
+  // NOTE: save() writes with putString (nvs_set_str). NVS enforces the item
+  // type on read, so we MUST read it back with getString — a getBytes read of
+  // a string-typed item fails with a type mismatch and silently loses all rules.
   char* blob = nullptr;
   bool ok = false;
-  if (len > 0 && len <= MAX_BLOB) {
-    blob = static_cast<char*>(malloc(len + 1));
-    if (blob && p.getBytes("blob", blob, len + 1) == len) {
-      JsonDocument doc;
-      if (deserializeJson(doc, blob) == DeserializationError::Ok && doc.is<JsonArray>()) {
-        for (const auto& el : doc.as<JsonArray>()) {
-          Rule r{};
-          if (ruleFromJson(el, r) && rules_.size() < MAX_RULES) rules_.push_back(r);
+  if (p.isKey("blob")) {
+    const size_t len = p.getStringLength("blob"); // includes NUL (core convention)
+    if (len > 0 && len <= MAX_BLOB) {
+      blob = static_cast<char*>(malloc(len + 1));
+      if (blob && p.getString("blob", blob, len) > 0) {
+        JsonDocument doc;
+        if (deserializeJson(doc, blob) == DeserializationError::Ok && doc.is<JsonArray>()) {
+          for (const auto& el : doc.as<JsonArray>()) {
+            Rule r{};
+            if (ruleFromJson(el, r) && rules_.size() < MAX_RULES) rules_.push_back(r);
+          }
+          ok = !rules_.empty();
         }
-        ok = !rules_.empty();
       }
     }
   }
@@ -135,6 +142,8 @@ bool RulesStore::loadFromNvs() {
 }
 
 bool RulesStore::save() const {
+  // NOTE: read-WRITE open. A read-only handle fails NOT_FOUND on a fresh
+  // flash (namespace absent) and would reject putString anyway.
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
   for (const auto& r : rules_) ruleToJson(r, arr.add<JsonObject>());
@@ -143,8 +152,11 @@ bool RulesStore::save() const {
   if (out.length() > MAX_BLOB) return false;
 
   Preferences p;
-  if (!p.begin(NS_RULES, true)) return false;
-  const bool ok = p.putString("blob", out.c_str()) == 0;
+  if (!p.begin(NS_RULES, false)) return false;
+  // Core put* returns strlen(value) on SUCCESS (0 on failure) — verify by
+  // key presence, not by the return value.
+  p.putString("blob", out.c_str());
+  const bool ok = p.isKey("blob");
   p.end();
   return ok;
 }

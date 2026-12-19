@@ -21,8 +21,10 @@ class WifiManager {
 public:
   void begin(ConfigStore& cfg);   // start per stored config (no blocking)
   void setMode(bool ap);          // explicit UI/API toggle; persists + applies
-  void applyCredentials(const String& ssid, const String& pass);
-                                   // PUT /api/config: try new creds, revert on failure
+  void applySync(const String& ssid, const String& pass);
+                                   // PUT /api/config: SYNCHRONOUS credential attempt —
+                                   // blocks the caller up to ~10 s and logs every step
+                                   // in one place; reverts to the previous mode on failure
   void wifiReset();               // clear credentials -> AP mode (button >= 3 s)
   void factoryReset();            // wipe all config -> reboot into AP mode (button >= 10 s)
 
@@ -38,13 +40,10 @@ private:
   bool tryConnectOnce(uint32_t timeout_ms);
   static void netctlTask(void* arg);
 
-  void doApplyCredentials();      // runs in netctl task context
-
   ConfigStore* cfg_ = nullptr;
   volatile NetState state_ = NetState::BOOTING;
   volatile bool want_ap_ = false;   // live-switch request from setMode()
-  volatile bool have_pend_ = false; // pending applyCredentials action
-  String pend_ssid_, pend_pass_;   // guarded by netctl task (single consumer)
+  volatile bool applying_ = false;  // synchronous apply in flight (web task): netctl stands by
   String last_error_;
   SemaphoreHandle_t ctl_sem_ = nullptr;
 };

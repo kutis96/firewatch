@@ -300,6 +300,15 @@ typedef struct camera_backend {
   reported back via `/api/status`.
 - Error states (`READOUT_TOO_SLOW`, `CAPTURE_ERROR`, `SXIF_ERROR`,
   `BOOTING_UP`) feed the capture task's recovery state machine.
+- Sensor filtering is exposed through the generic backend interface
+  (`FilterCfg` in `backend_i.h`; `setFilters()` is a best-effort virtual):
+  temporal filter enable + 16-bit strength, rolling-average enable + frame
+  count N, median enable + kernel size. MI48 maps this onto `FILTER_CONTROL`
+  (0xD0), `FILTER_SETTING_1` (0xD1–0xD2, LSB-first) and `FILTER_SETTING_2`
+  (0xD3). The datasheet requires the `TEMPORAL_INIT` bit to be raised
+  whenever a new temporal strength is written (the module auto-clears it
+  after ~40 ms of filter re-initialisation). Settings are NVS-persisted and
+  applied live from the UI (PUT /api/config, no reboot).
 
 ---
 

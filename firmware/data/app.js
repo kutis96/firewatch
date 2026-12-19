@@ -254,6 +254,12 @@ async function loadConfig() {
   $("cf-ledgpio").value = c.system.led_gpio;
   $("cf-ledlow").checked = !!c.system.led_active_low;
   $("cf-authen").checked = !!c.system.auth_enabled;
+  const fl = c.filters || {};
+  $("cf-ftemp").checked = !!fl.temporal_enable;
+  $("cf-tstr").value = fl.temporal_strength != null ? fl.temporal_strength : 50;
+  $("cf-ravg").checked = !!fl.rollavg_enable;
+  $("cf-ravgn").value = fl.rollavg_frames != null ? fl.rollavg_frames : 4;
+  $("cf-med").value = fl.median_enable ? (fl.median_kernel ? "5" : "3") : "off";
   $("wf-ssid").value = c.wifi.ssid || "";
   const modeBtn = $("modebtn");
   modeBtn.textContent = c.wifi.ap_mode ? "Switch to STA (router) mode" : "Switch to AP (self-hosted) mode";
@@ -261,11 +267,19 @@ async function loadConfig() {
 
 $("sysform").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const med = $("cf-med").value;
   const body = { system: {
     hostname: $("cf-host").value, fps_target: +$("cf-fps").value, check_interval_ms: +$("cf-chk").value,
     emissivity: +$("cf-emis").value, offset_corr_c: +$("cf-off").value,
     led_gpio: +$("cf-ledgpio").value, led_active_low: $("cf-ledlow").checked,
     auth_enabled: $("cf-authen").checked, token: $("cf-token").value,
+  }, filters: {
+    temporal_enable: $("cf-ftemp").checked,
+    temporal_strength: Math.max(0, Math.min(65535, +$("cf-tstr").value || 0)),
+    rollavg_enable: $("cf-ravg").checked,
+    rollavg_frames: Math.max(1, Math.min(255, +$("cf-ravgn").value || 1)),
+    median_enable: med !== "off",
+    median_kernel: med === "5" ? 1 : 0,
   }};
   try { await api("PUT", "/api/config", body); $("sysmsg").textContent = "saved ✓"; setTimeout(() => ($("sysmsg").textContent = ""), 2500); }
   catch (err) { $("sysmsg").textContent = err.message; }
@@ -317,9 +331,6 @@ async function refreshNet() {
   try {
     const s = await api("GET", "/api/status");
     const st = (s.net && s.net.state) || "?";
-    const badge = $("netbadge");
-    badge.textContent = st.replace("_", " ");
-    badge.className = st === "sta_ok" ? "ok" : st === "ap_mode" ? "warn" : "bad";
     $("netstate").textContent = `State: ${st}${s.net.last_error ? " · last error: " + s.net.last_error : ""}`;
     if (st !== "sta_ok") showTab("config"); // setup flow: surface the config page first
   } catch (_) {}

@@ -5,6 +5,8 @@
 #include <Arduino.h>
 #include <Preferences.h>
 
+#include "camera/backend_i.h"
+
 struct SystemConfig {
   char hostname[32] = "firewatch";   // mDNS name -> firewatch.local
   uint8_t led_gpio = 2;              // status LED pin (most dev boards: GPIO2)
@@ -22,6 +24,8 @@ struct SystemConfig {
   int mi48_header_mode = 0;          // 0 = auto-detect via EVK_TEST, 1 = force on, -1 = force off
   uint32_t mi48_spi_hz = 20000000;  // SPI readout clock (wiring-experiment knob)
   int mi48_ready_poll = 0;          // 0 = D_READY pin, 1 = poll STATUS.DATA_READY over I2C
+
+  FilterCfg filters;                 // sensor filtering (generic; backend maps what it supports)
 };
 
 struct WifiConfig {
@@ -45,6 +49,7 @@ public:
 
 private:
   static void clamp(SystemConfig& c);
+  static FilterCfg clampFilters(FilterCfg f);
   SystemConfig system_{};
   WifiConfig wifi_{};
 };

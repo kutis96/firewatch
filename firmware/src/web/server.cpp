@@ -384,6 +384,13 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     sys["offset_corr_c"] = s.offset_corr_c;
     sys["mi48_spi_hz"] = s.mi48_spi_hz;
     sys["mi48_ready_poll"] = s.mi48_ready_poll;
+    JsonObject fl = doc["filters"].to<JsonObject>();
+    fl["temporal_enable"] = s.filters.temporal_enable;
+    fl["temporal_strength"] = s.filters.temporal_strength;
+    fl["rollavg_enable"] = s.filters.rollavg_enable;
+    fl["rollavg_frames"] = s.filters.rollavg_frames;
+    fl["median_enable"] = s.filters.median_enable;
+    fl["median_kernel"] = s.filters.median_kernel;
     JsonObject wf = doc["wifi"].to<JsonObject>();
     wf["ssid"] = cfg_->wifi().ssid;
     wf["ap_mode"] = cfg_->wifi().ap_mode;
@@ -415,6 +422,30 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       s.mi48_spi_hz = static_cast<uint32_t>(sysj["mi48_spi_hz"] | s.mi48_spi_hz);
       s.mi48_ready_poll = static_cast<int>(sysj["mi48_ready_poll"] | s.mi48_ready_poll);
       if (cfg_->saveSystem(s)) changed = true;
+    }
+
+    // Sensor filtering: merge into current config, persist, and apply LIVE to
+    // the running backend (no reboot). Backends without support ignore it.
+    const JsonVariant flj = doc["filters"];
+    if (flj && flj.is<JsonObject>()) {
+      auto s = cfg_->system();
+      FilterCfg f = s.filters;
+      if (flj["temporal_enable"].is<bool>()) f.temporal_enable = flj["temporal_enable"].as<bool>();
+      f.temporal_strength = static_cast<uint16_t>(flj["temporal_strength"] | f.temporal_strength);
+      if (flj["rollavg_enable"].is<bool>()) f.rollavg_enable = flj["rollavg_enable"].as<bool>();
+      f.rollavg_frames = static_cast<uint8_t>(flj["rollavg_frames"] | f.rollavg_frames);
+      if (flj["median_enable"].is<bool>()) f.median_enable = flj["median_enable"].as<bool>();
+      f.median_kernel = static_cast<uint8_t>(flj["median_kernel"] | f.median_kernel);
+      s.filters = f;
+      const bool save_ok = cfg_->saveSystem(s);
+      FW_LOG(FW_L_INFO, "web", "PUT /api/config: filters temporal=%d strength=%u rollavg=%d n=%u median=%d kernel=%u saved=%d",
+             (int) f.temporal_enable, (unsigned) f.temporal_strength, (int) f.rollavg_enable,
+             (unsigned) f.rollavg_frames, (int) f.median_enable, (unsigned) f.median_kernel, (int) save_ok);
+      if (cam_) {
+        const bool applied = cam_->setFilters(cfg_->system().filters);
+        FW_LOG(applied ? FW_L_INFO : FW_L_WARN, "web", "filters applied to backend: %s", applied ? "ok" : "backend rejected/unsupported");
+      }
+      changed = true;
     }
 
     const JsonVariant wfj = doc["wifi"];

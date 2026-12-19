@@ -20,6 +20,21 @@ constexpr uint8_t REG_SENXOR_TYPE   = 0xBA; // RO camera type -> FPA shape
 constexpr uint8_t REG_EMISSIVITY    = 0xCA; // RW emissivity, integer percent
 constexpr uint8_t REG_OFFSET_CORR   = 0xCB; // RW whole-frame offset correction (0.05 K per LSB)
 
+// Filtering (datasheet v3.1.3, Tables 19-21). FILTER_CONTROL bits:
+//   bit0 TEMPORAL_ENABLE  bit1 TEMPORAL_INIT (write 1 whenever a new
+//   FILTER_SETTING_1 value is written; auto-clears after ~40 ms init)
+//   bit2 ROLL_AVG_ENABLE  bit5 MEDIAN_KERNEL_SELECT (0=3x3, 1=5x5)
+//   bit6 MEDIAN_ENABLE
+constexpr uint8_t REG_FILTER_CONTROL    = 0xD0;
+constexpr uint8_t REG_FILTER_SETTING_1L = 0xD1; // temporal strength, LSB
+constexpr uint8_t REG_FILTER_SETTING_1H = 0xD2; // temporal strength, MSB
+constexpr uint8_t REG_FILTER_SETTING_2  = 0xD3; // rolling-average N frames
+constexpr uint8_t FC_TEMPORAL_ENABLE = 0x01;
+constexpr uint8_t FC_TEMPORAL_INIT   = 0x02;
+constexpr uint8_t FC_ROLLAVG_ENABLE  = 0x04;
+constexpr uint8_t FC_MEDIAN_KERNEL   = 0x20; // bit5: 0=3x3, 1=5x5
+constexpr uint8_t FC_MEDIAN_ENABLE   = 0x40;
+
 // FRAME_MODE bits
 constexpr uint8_t MODE_SINGLE_FRAME    = 0x01;
 constexpr uint8_t MODE_CONTINUOUS      = 0x02;
@@ -110,6 +125,31 @@ bool MI48::waitForBoot(uint32_t timeout_ms) {
   }
 }
 
+bool MI48::setFilters(const FilterCfg& f) {
+  // Temporal strength is a 16-bit value split across 0xD1 (LSB) / 0xD2 (MSB).
+  // The datasheet requires TEMPORAL_INIT=1 whenever a new strength value is
+  // written; the module auto-clears the bit once init completes (~40 ms). We
+  // always (re)write the strength registers, so we always raise INIT.
+  bool ok = true;
+  ok &= regWrite(REG_FILTER_SETTING_1L, static_cast<uint8_t>(f.temporal_strength & 0xFF));
+  ok &= regWrite(REG_FILTER_SETTING_1H, static_cast<uint8_t>((f.temporal_strength >> 8) & 0xFF));
+  ok &= regWrite(REG_FILTER_SETTING_2, static_cast<uint8_t>(f.rollavg_frames));
+
+  uint8_t ctrl = 0;
+  if (f.temporal_enable) ctrl |= FC_TEMPORAL_ENABLE;
+  ctrl |= FC_TEMPORAL_INIT; // init the temporal filter with the new strength
+  if (f.rollavg_enable)   ctrl |= FC_ROLLAVG_ENABLE;
+  if (f.median_kernel)     ctrl |= FC_MEDIAN_KERNEL;
+  if (f.median_enable)     ctrl |= FC_MEDIAN_ENABLE;
+  ok &= regWrite(REG_FILTER_CONTROL, ctrl);
+
+  FW_LOG(FW_L_INFO, "cam", "filters: temporal=%d strength=%u rollavg=%d n=%u median=%s ctrl=0x%02X -> %s",
+         (int)f.temporal_enable, (unsigned)f.temporal_strength, (int)f.rollavg_enable,
+         (unsigned)f.rollavg_frames, f.median_enable ? (f.median_kernel ? "5x5" : "3x3") : "off",
+         ctrl, ok ? "ok" : "I2C write FAILED");
+  return ok;
+}
+
 bool MI48::begin(const BackendCfg& cfg) {
   self_ = this;
 
@@ -188,6 +228,7 @@ bool MI48::begin(const BackendCfg& cfg) {
   }
 
   setFps(cfg.fps_target);
+  setFilters(cfg.filters); // persistent filter prefs from NVS (DESIGN.md §8)
 
   uint8_t mode = MODE_CONTINUOUS | (header_ ? 0 : MODE_NO_HEADER);
   return regWrite(REG_FRAME_MODE, mode);

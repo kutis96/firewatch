@@ -16,7 +16,6 @@
     <button data-tab="config">Config</button>
     <button data-tab="events">Events</button>
   </nav>
-  <div id="netbadge" title="network state"></div>
 </header>
 
 <main>
@@ -115,6 +114,25 @@
       <label>Check interval (ms) <input type="number" id="cf-chk" value="500" min="50" max="60000"></label>
       <label>Emissivity <input type="number" id="cf-emis" value="0.95" step="0.01" min="0.01" max="1"></label>
       <label>Offset correction (°C) <input type="number" id="cf-off" value="0" step="0.5"></label>
+      <fieldset class="span2">
+        <legend>Sensor filtering</legend>
+        <div class="row4">
+          <label class="check"><input type="checkbox" id="cf-ftemp" checked> Temporal filter</label>
+          <label>Temporal strength (0–65535) <input type="number" id="cf-tstr" value="50" min="0" max="65535"></label>
+        </div>
+        <div class="row4">
+          <label class="check"><input type="checkbox" id="cf-ravg"> Rolling average</label>
+          <label>Rolling frames N (1–255) <input type="number" id="cf-ravgn" value="4" min="1" max="255"></label>
+          <label>Median filter
+            <select id="cf-med">
+              <option value="off" selected>Off</option>
+              <option value="3">3×3</option>
+              <option value="5">5×5</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint">Applied live (no reboot). Higher temporal strength = steadier readout but ghosting on fast changes; the sensor re-initializes its temporal filter on every change.</p>
+      </fieldset>
       <label>LED GPIO <input type="number" id="cf-ledgpio" value="2" min="0" max="39"></label>
       <label class="check"><input type="checkbox" id="cf-ledlow"> LED active-low</label>
       <label class="check"><input type="checkbox" id="cf-authen"> Require API token</label>

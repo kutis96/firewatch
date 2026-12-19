@@ -12,6 +12,7 @@ public:
   bool begin(const BackendCfg& cfg) override;
   void end() override;
   bool setFps(float fps) override;
+  bool setFilters(const FilterCfg& f) override;
   bool readFrame(uint16_t* out, uint32_t timeout_ms) override;
   float actualFps() const override;
   uint32_t sourceEdges() const override { return ready_edges_; }

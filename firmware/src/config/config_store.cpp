@@ -9,10 +9,23 @@ constexpr const char* NS_WIFI   = "fwifi"; // was "wifi": renamed to rule out co
 constexpr const char* NS_LEGACY_WIFI = "wifi";
 constexpr const char* NS_RULES  = "rules";
 
-// NOTE on core return semantics: Preferences::put* returns strlen(value)
-// (or 1) on SUCCESS and 0 on failure — the opposite of an `== 0` check, and
-// empty strings are indistinguishable from failure by return value. So: write
-// unconditionally (no short-circuit!) and verify success by key presence.
+// Sensor-filter keys (flat, namespaced by prefix):
+//   ftemp=temporal enable, tstr=temporal strength (u16),
+//   ravg=rolling-average enable, ravgn=N frames, med=median enable, medk=kernel.
+void writeFilters(Preferences& p, const FilterCfg& f) {
+  p.putBool("ftemp", f.temporal_enable);
+  p.putUShort("tstr", f.temporal_strength);
+  p.putBool("ravg", f.rollavg_enable);
+  p.putUChar("ravgn", f.rollavg_frames);
+  p.putBool("med", f.median_enable);
+  p.putUChar("medk", f.median_kernel);
+}
+
+bool filtersKeysPresent(Preferences& p) {
+  return p.isKey("ftemp") && p.isKey("tstr") && p.isKey("ravg") &&
+         p.isKey("ravgn") && p.isKey("med") && p.isKey("medk");
+}
+
 bool writeSystem(Preferences& p, const SystemConfig& c) {
   p.putString("host", c.hostname);
   p.putUChar("ledgpio", c.led_gpio);
@@ -27,11 +40,12 @@ bool writeSystem(Preferences& p, const SystemConfig& c) {
   p.putInt("hdrmode", c.mi48_header_mode);
   p.putULong("spihz", c.mi48_spi_hz);
   p.putInt("rdypoll", c.mi48_ready_poll);
+  writeFilters(p, c.filters);
   return p.isKey("host") && p.isKey("ledgpio") && p.isKey("ledlow") &&
          p.isKey("authen") && p.isKey("tok") && p.isKey("fps") &&
          p.isKey("chkms") && p.isKey("chkn") && p.isKey("emis") &&
          p.isKey("offc") && p.isKey("hdrmode") && p.isKey("spihz") &&
-         p.isKey("rdypoll");
+         p.isKey("rdypoll") && filtersKeysPresent(p);
 }
 
 bool writeWifi(Preferences& p, const WifiConfig& w) {
@@ -55,11 +69,25 @@ void healStr(Preferences& p, const char* ns, const char* key, size_t cap, const 
   }
 }
 
+// NOTE on core return semantics: Preferences::put* returns strlen(value)
+// (or 1) on SUCCESS and 0 on failure — the opposite of an `== 0` check, and
+// empty strings are indistinguishable from failure by return value. So: write
+// unconditionally (no short-circuit!) and verify success by key presence.
 } // namespace
+
+FilterCfg ConfigStore::clampFilters(FilterCfg f) {
+  if (f.rollavg_frames < 1) f.rollavg_frames = 1; // N=0 would divide by zero in the sensor's EWMA
+  if (f.rollavg_frames > 255) f.rollavg_frames = 255;
+  f.median_kernel = f.median_kernel ? 1 : 0;
+  return f;
+}
 
 void ConfigStore::clamp(SystemConfig& c) {
   if (c.hostname[0] == '\0') snprintf(c.hostname, sizeof(c.hostname), "%s", "firewatch");
-  for (auto& ch : c.hostname) if (!isalnum(static_cast<unsigned char>(ch)) && ch != '-') ch = '-';
+  // Sanitize only the actual string content — iterating the whole fixed buffer
+  // would also 'sanitize' the NUL terminator and trailing zeros into dashes.
+  for (size_t i = 0; i < strnlen(c.hostname, sizeof(c.hostname)); i++)
+    if (!isalnum(static_cast<unsigned char>(c.hostname[i])) && c.hostname[i] != '-') c.hostname[i] = '-';
   if (c.led_gpio > 39) c.led_gpio = 2;
   if (c.token[0] == '\0') c.auth_enabled = false;
   if (c.fps_target < 1.0f) c.fps_target = 1.0f;
@@ -71,6 +99,7 @@ void ConfigStore::clamp(SystemConfig& c) {
   if (c.mi48_spi_hz < 100000) c.mi48_spi_hz = 100000;
   if (c.mi48_spi_hz > 40000000) c.mi48_spi_hz = 40000000;
   if (c.mi48_ready_poll != 0 && c.mi48_ready_poll != 1) c.mi48_ready_poll = 0;
+  c.filters = clampFilters(c.filters);
 }
 
 void ConfigStore::load() {
@@ -114,6 +143,13 @@ void ConfigStore::load() {
     if (!p.isKey("hdrmode")) p.putInt("hdrmode", d.mi48_header_mode);
     if (!p.isKey("spihz"))   p.putULong("spihz", d.mi48_spi_hz);
     if (!p.isKey("rdypoll")) p.putInt("rdypoll", d.mi48_ready_poll);
+    // Heal filter keys individually: only missing keys, never clobber stored ones.
+    if (!p.isKey("ftemp")) p.putBool("ftemp", d.filters.temporal_enable);
+    if (!p.isKey("tstr"))  p.putUShort("tstr", d.filters.temporal_strength);
+    if (!p.isKey("ravg"))  p.putBool("ravg", d.filters.rollavg_enable);
+    if (!p.isKey("ravgn")) p.putUChar("ravgn", d.filters.rollavg_frames);
+    if (!p.isKey("med"))   p.putBool("med", d.filters.median_enable);
+    if (!p.isKey("medk"))  p.putUChar("medk", d.filters.median_kernel);
   }
 
   system_.hostname[0] = '\0';
@@ -133,6 +169,12 @@ void ConfigStore::load() {
   system_.mi48_header_mode   = p.getInt("hdrmode", 0);
   system_.mi48_spi_hz        = static_cast<uint32_t>(p.getULong("spihz", 20000000));
   system_.mi48_ready_poll    = p.getInt("rdypoll", 0);
+  system_.filters.temporal_enable   = p.getBool("ftemp", true);
+  system_.filters.temporal_strength = p.getUShort("tstr", 50);
+  system_.filters.rollavg_enable    = p.getBool("ravg", false);
+  system_.filters.rollavg_frames    = p.getUChar("ravgn", 4);
+  system_.filters.median_enable      = p.getBool("med", false);
+  system_.filters.median_kernel      = p.getUChar("medk", 0);
   clamp(system_);
   p.end();
 

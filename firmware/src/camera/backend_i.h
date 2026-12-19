@@ -16,6 +16,19 @@ struct CameraCaps {
   bool push_source;      // true = D_READY-driven (MI48), false = polled (MLX90640-style)
 };
 
+// Sensor filtering request (DESIGN.md §3.3). Generic concepts, sensor-specific
+// mapping: backends apply what they support and ignore the rest. MI48 maps these
+// onto FILTER_CONTROL (0xD0) / FILTER_SETTING_1 (0xD1-0xD2) / FILTER_SETTING_2
+// (0xD3); see mi48.cpp.
+struct FilterCfg {
+  bool temporal_enable = true;      // time-domain IIR smoothing (MI48 default: on)
+  uint16_t temporal_strength = 50; // 16-bit; higher = more stable, more ghosting
+  bool rollavg_enable = false;      // rolling average over N frames (MI48 default: off)
+  uint8_t rollavg_frames = 4;       // N, 1..255 (MI48 reset value: 4)
+  bool median_enable = false;        // spatial median filter (MI48 default: off)
+  uint8_t median_kernel = 0;         // 0 = 3x3, 1 = 5x5
+};
+
 struct BackendCfg {
   float fps_target = 25.0f;
   float emissivity = 0.95f;   // 0..1, applied if the sensor supports it
@@ -23,6 +36,7 @@ struct BackendCfg {
   int header_mode = 0;        // MI48-specific: 0 auto / 1 force on / -1 force off (ignored by others)
   uint32_t spi_hz = 20000000; // SPI readout clock (MI48; ignored by polled backends)
   int ready_poll = 0;         // MI48: 0 = D_READY pin, 1 = poll STATUS.DATA_READY over I2C
+  FilterCfg filters;           // sensor filtering; best-effort per backend
 };
 
 class ThermalBackend {
@@ -36,6 +50,10 @@ public:
 
   // Best-effort frame rate selection (sensor may quantize, e.g. divisors).
   virtual bool setFps(float fps) = 0;
+
+  // Apply filtering controls live (no restart). Backends without support keep
+  // the default no-op and return false; the pipeline does not care.
+  virtual bool setFilters(const FilterCfg& f) { (void)f; return false; }
 
   // Wait up to timeout_ms for the next frame and copy width*height canonical
   // values into out (row-major). Returns false on timeout or sensor error.

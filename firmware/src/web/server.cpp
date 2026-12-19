@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "web/server.h"
+#include "fw_log.h"
 
 #include <ESPAsyncWebServer.h> // approved dependency (ESP32Async fork, v3 API)
 #include <ArduinoJson.h>       // approved dependency
@@ -114,7 +115,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
   });
 
   // ---- static UI from LittleFS (data/) ----
-  if (!LittleFS.begin(true)) Serial.println(F("[web] LittleFS mount failed"));
+  if (!LittleFS.begin(true)) FW_LOG(FW_L_ERROR, "web", "LittleFS mount FAILED - UI/API assets unavailable");
   server.serveStatic("/", LittleFS, "").setDefaultFile("index.html");
   server.onNotFound([](AsyncWebServerRequest* req) {
     if (req->url().startsWith("/api/")) req->send(404, "application/json", "{\"error\":\"not found\"}");

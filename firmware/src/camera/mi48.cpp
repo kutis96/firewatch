@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "camera/mi48.h"
 
-#include "fw.h" // pin map (DESIGN.md §2.4)
+#include "fw.h"    // pin map (DESIGN.md §2.4)
+#include "fw_log.h"
 
 #include <SPI.h>
 #include <Wire.h>
@@ -79,6 +80,7 @@ bool MI48::regRead(uint8_t reg, uint8_t& out) {
     return true;
   }
   Wire.endTransmission(); // bus error recovery
+  FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "I2C reg read failed (reg 0x%02X, addr 0x%02X) - check SDA/SCL + pull-ups", (unsigned)reg, (unsigned)I2C_ADDR);
   return false;
 }
 
@@ -129,14 +131,21 @@ bool MI48::begin(const BackendCfg& cfg) {
   attachInterrupt(digitalPinToInterrupt(PIN_CAM_READY), onReadyISR, RISING);
 
   uint8_t evk = 0;
-  bool has_bridge = regRead(REG_EVK_TEST, evk) && (evk == 0xFF);
+  const bool evk_read_ok = regRead(REG_EVK_TEST, evk);
+  const bool has_bridge = evk_read_ok && (evk == 0xFF);
+  FW_LOG(has_bridge ? FW_L_INFO : FW_L_WARN, "cam",
+         "EVK_TEST read %s: header mode = %s",
+         evk_read_ok ? "ok" : "FAILED (no ACK on 0x40?)", has_bridge ? "present" : "absent");
 
   if (!has_bridge) {
     // Bare module: load calibration from flash and initialize the SenXor.
     if (!regWrite(REG_SENXOR_POWERUP, 0x13)) return false;
     delay(150);
   }
-  if (!waitForBoot(3000)) return false;
+  if (!waitForBoot(3000)) {
+    FW_LOG(FW_L_ERROR, "cam", "SenXor still BOOTING_UP after 3 s - is the module powered and out of reset?");
+    return false;
+  }
 
   // Camera type -> FPA shape (vendor demo: types 0/1/3/4 are 80x62, type 2 is 32x32).
   uint8_t type = 0;
@@ -145,6 +154,9 @@ bool MI48::begin(const BackendCfg& cfg) {
       case 2: caps_.width = 32; caps_.height = 32; break;
       default: caps_.width = 80; caps_.height = 62; break; // 0,1,3,4 and unknown
     }
+    FW_LOG(FW_L_INFO, "cam", "SenXor type %u -> %ux%u", (unsigned)type, (unsigned)caps_.width, (unsigned)caps_.height);
+  } else {
+    FW_LOG(FW_L_WARN, "cam", "SENXOR_TYPE unreadable; assuming %ux%u", caps_.width, caps_.height);
   }
   pixels_ = static_cast<uint16_t>(caps_.width * caps_.height);
 
@@ -216,7 +228,10 @@ bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
           crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021) : static_cast<uint16_t>(crc << 1);
       }
     }
-    if (crc != hdr[HDR_CRC]) crc_errors_++;
+    if (crc != hdr[HDR_CRC]) {
+      crc_errors_++;
+      FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "frame CRC mismatch (%lu so far) - wiring/SPI clock too fast?", (unsigned long)crc_errors_);
+    }
   }
 
   frames_read_++;

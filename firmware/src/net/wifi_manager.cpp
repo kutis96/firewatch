@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "net/wifi_manager.h"
+#include "fw_log.h"
 
 #include <ESPmDNS.h>
 #include <esp_system.h> // esp_restart()
@@ -30,6 +31,16 @@ uint32_t retryDelay(int attempt) {
   return d;
 }
 } // namespace
+
+const char* WifiManager::stateName(NetState s) {
+  switch (s) {
+    case NetState::BOOTING:        return "boot";
+    case NetState::STA_CONNECTING: return "sta-err";
+    case NetState::STA_OK:         return "sta-ok";
+    case NetState::AP_MODE:        return "ap";
+  }
+  return "?";
+}
 
 void WifiManager::begin(ConfigStore& cfg) {
   cfg_ = &cfg;
@@ -76,6 +87,8 @@ void WifiManager::netctlTask(void* arg) {
 
     // STA retry loop with backoff. Failure NEVER changes mode (DESIGN.md §8.1).
     if (self->tryConnectOnce(10000)) {
+      FW_LOG(FW_L_INFO, "wifi", "STA connected: '%s' ip=%s rssi=%d",
+             self->cfg_->wifi().ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI());
       self->state_ = NetState::STA_OK;
       self->last_error_ = "";
       startMdns(self->cfg_->system().hostname);
@@ -83,7 +96,10 @@ void WifiManager::netctlTask(void* arg) {
       attempt = 0;
     } else {
       if (self->state_ != NetState::STA_CONNECTING) self->last_error_ = "association failed";
-      delay(retryDelay(++attempt)); // angry LED is driven by state, not here
+      const uint32_t backoff = retryDelay(++attempt);
+      FW_LOG_THROTTLED(0, FW_L_WARN, "wifi", "STA association failed (attempt %d); retry in %lu s (last: %s)",
+                       attempt, (unsigned long)(backoff / 1000), self->lastError().c_str());
+      delay(backoff); // angry LED is driven by state, not here
     }
   }
 }
@@ -113,6 +129,7 @@ void WifiManager::enterAp() {
   state_ = NetState::AP_MODE;
   last_error_ = "";
   startMdns(cfg_->system().hostname);
+  FW_LOG(FW_L_INFO, "wifi", "AP mode: '%s' (gateway %s)", ssid.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
 void WifiManager::setMode(bool ap) {
@@ -125,6 +142,7 @@ void WifiManager::setMode(bool ap) {
 }
 
 void WifiManager::wifiReset() {
+  FW_LOG(FW_L_INFO, "wifi", "WiFi reset requested (button): clearing credentials -> AP mode");
   cfg_->wifiReset(); // credentials gone -> AP mode is the only sane state
   want_ap_ = true;
   if (ctl_sem_) xSemaphoreGive(ctl_sem_);
@@ -170,10 +188,13 @@ void WifiManager::doApplyCredentials() {
     WiFi.disconnect(false, false);
     if (state_ != NetState::AP_MODE) state_ = NetState::STA_CONNECTING; // keep old creds
     last_error_ = "new credentials failed - reverted";
+    FW_LOG(FW_L_WARN, "wifi", "new credentials for '%s' failed within 10 s - reverted to previous", pend_ssid_.c_str());
   }
 }
 
 void WifiManager::factoryReset() {
+  FW_LOG(FW_L_WARN, "wifi", "FACTORY RESET (button): wiping all config, rebooting");
+  delay(100); // let the line flush before the reboot
   cfg_->factoryReset();
   esp_restart(); // boots with defaults -> AP mode provisioning
 }

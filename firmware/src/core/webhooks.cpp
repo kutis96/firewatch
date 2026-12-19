@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/webhooks.h"
+#include "fw_log.h"
 
 #include <WiFi.h>       // WiFiClient + macAddress (deviceId)
 #include <HTTPClient.h>
@@ -201,5 +202,8 @@ void WebhookEngine::workerTask(void* arg) {
     String detail;
     const bool ok = self->sendWithRetry(ev, detail);
     self->logResult(ev, ok, detail);
+    FW_LOG(ok ? FW_L_INFO : FW_L_ERROR, "hook", "%s -> %s %s [%s] (%s)",
+           ev.rule_name.c_str(), ev.wh.method.c_str(), ev.wh.url.c_str(),
+           ev.event_type.c_str(), detail.c_str());
   }
 }

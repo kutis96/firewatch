@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "net/device_ui.h"
 
-#include "fw.h" // PIN_BTN + button hold thresholds (DESIGN.md §2.4/§8)
+#include "fw.h"    // PIN_BTN + button hold thresholds (DESIGN.md §2.4/§8)
+#include "fw_log.h"
 
 namespace {
 enum class Pattern { SOLID, BLINK_5HZ, BLINK_0P5HZ }; // DESIGN.md §8.2
@@ -75,6 +76,7 @@ void DeviceUi::uiTask(void* arg) {
           press_start = millis();
         } else {
           const uint32_t held = millis() - press_start;
+          FW_LOG(FW_L_INFO, "ui", "button released after %lu ms", (unsigned long)held);
           if (held >= BTN_FACTORY_RESET_MS) {
             a->wifi->factoryReset(); // reboots into AP mode with defaults
           } else if (held >= BTN_WIFI_RESET_MS) {

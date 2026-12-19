@@ -37,6 +37,7 @@ public:
 
   size_t recentLog(LogEntry* out, size_t limit) const;
   uint32_t overflowCount() const { return overflow_; }
+  size_t queueDepth() const { return count_; } // for the serial heartbeat
 
 private:
   static void workerTask(void* arg);

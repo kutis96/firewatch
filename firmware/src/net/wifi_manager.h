@@ -27,6 +27,7 @@ public:
   void factoryReset();            // wipe all config -> reboot into AP mode (button >= 10 s)
 
   NetState state() const { return state_; }
+  static const char* stateName(NetState s); // short tag for serial logs / API
   String lastError() const;       // for /api/status and the UI
   bool staConnected() const { return state_ == NetState::STA_OK; }
   int8_t rssi() const { return WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0; }

@@ -14,6 +14,7 @@
 
 #include "camera/backend_i.h"
 #include "config/config_store.h"
+#include "fw_log.h"
 #include "core/framehub.h"
 #include "core/history.h"
 #include "core/rules.h"
@@ -40,7 +41,8 @@ void captureTask(void*) {
     if (g_cam->readFrame(px, 250)) {
       g_hub.publish(px, caps.width, caps.height);
     } else {
-      delay(10); // D_READY timeout / sensor error: back off briefly and retry.
+      FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "readFrame failed (D_READY timeout / sensor error); backing off");
+      delay(10); // back off briefly and retry.
                  // The capture task's recovery state machine is v1.1 (DESIGN.md §3.4).
     }
   }
@@ -62,6 +64,9 @@ void rulesTask(void*) {
       const Rule::State prev_state = r.state; // evaluate() may transition r.state
       const auto ev = RulesStore::evaluate(r, ctx);
       if (ev == RuleEvent::NONE) continue;
+      FW_LOG(FW_L_WARN, "rule", "'%s' -> %s (max=%d.%u K, thr_hi=%d.%u K)",
+             r.name.c_str(), (ev == RuleEvent::ALARM) ? "ALARM" : "NORMAL",
+             st.max_raw / 10, st.max_raw % 10, r.thr_hi_canon / 10, r.thr_hi_canon % 10);
       HookEvent he{};
       he.rule_id = r.id;
       he.rule_name = r.name;
@@ -91,7 +96,12 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.printf("FireWatch v%s boot (ESP32-WROOM-32)\n", FW_VERSION);
+  FW_LOG(FW_L_INFO, "boot", "FireWatch v%s starting (ESP32-WROOM-32, log level %d)", FW_VERSION, FW_LOG_LEVEL);
+
+  const auto& sys0 = g_cfg.system();
+  FW_LOG(FW_L_INFO, "boot", "pins: CLK=%d MISO=%d MOSI=%d CS=%d READY=%d RST=%d SDA=%d SCL=%d BTN=%d LED=%d",
+         PIN_CAM_CLK, PIN_CAM_MISO, PIN_CAM_MOSI, PIN_CAM_CS, PIN_CAM_READY, PIN_CAM_RESET,
+         PIN_I2C_SDA, PIN_I2C_SCL, PIN_BTN, sys0.led_gpio);
 
   g_cfg.load();
   g_hub.begin();
@@ -110,11 +120,11 @@ void setup() {
 
   g_cam = createBackend();
   if (g_cam->begin(bc)) {
-    Serial.printf("[cam] %s up: %ux%u @ ~%.1f fps\n", g_cam->caps().name,
-                  g_cam->caps().width, g_cam->caps().height, g_cam->actualFps());
+    FW_LOG(FW_L_INFO, "cam", "%s up: %ux%u @ ~%.1f fps", g_cam->caps().name,
+           g_cam->caps().width, g_cam->caps().height, g_cam->actualFps());
     xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 3, nullptr, 1);
   } else {
-    Serial.println(F("[cam] backend init FAILED - running without camera (check wiring)"));
+    FW_LOG(FW_L_ERROR, "cam", "backend init FAILED - running without camera (check wiring: I2C addr 0x40, nRESET, power)");
   }
 
   g_wifi.begin(g_cfg); // explicit mode selection per DESIGN.md §8.1
@@ -122,9 +132,26 @@ void setup() {
   xTaskCreatePinnedToCore(rulesTask, "rules", 8192, nullptr, 2, nullptr, 0);
 
   g_web.begin(g_cfg, g_hub, g_hist, g_rules, g_hooks, g_cam, g_wifi);
-  Serial.println(F("[web] server up"));
+  FW_LOG(FW_L_INFO, "web", "server up");
 }
 
 void loop() {
   delay(1000); // all work happens in tasks; keep the Arduino loop inert
+
+  // Heartbeat: one line every 10 s — the cheapest possible "is it alive and
+  // healthy" probe during bring-up and in the field.
+  static uint32_t last_beat = 0;
+  static uint32_t last_frames = 0;
+  const uint32_t now = millis();
+  if (now - last_beat < 10000) return;
+  const uint32_t frames = g_hub.framesPublished();
+  const uint32_t fps_x10 = (frames - last_frames) / ((now - last_beat) / 1000) * 10;
+  last_frames = frames;
+  last_beat = now;
+
+  FW_LOG(FW_L_INFO, "stat", "heap=%u min_heap=%u frames=%u (%u.%u fps) wifi=%s rssi=%d rules=%u hooks_q=%u",
+         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+         (unsigned)frames, fps_x10 / 10, fps_x10 % 10,
+         WifiManager::stateName(g_wifi.state()), WiFi.RSSI(),
+         (unsigned)g_rules.count(), (unsigned)g_hooks.queueDepth());
 }

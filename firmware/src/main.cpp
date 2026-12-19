@@ -118,6 +118,7 @@ void setup() {
   bc.offset_corr_c = sys.offset_corr_c;
   bc.header_mode = sys.mi48_header_mode;
   bc.spi_hz = sys.mi48_spi_hz;
+  bc.ready_poll = sys.mi48_ready_poll;
 
   g_cam = createBackend();
   if (g_cam->begin(bc)) {

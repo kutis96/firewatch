@@ -382,6 +382,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     sys["emissivity"] = s.emissivity;
     sys["offset_corr_c"] = s.offset_corr_c;
     sys["mi48_spi_hz"] = s.mi48_spi_hz;
+    sys["mi48_ready_poll"] = s.mi48_ready_poll;
     JsonObject wf = doc["wifi"].to<JsonObject>();
     wf["ssid"] = cfg_->wifi().ssid;
     wf["ap_mode"] = cfg_->wifi().ap_mode;
@@ -411,6 +412,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       s.emissivity = static_cast<float>(sysj["emissivity"] | s.emissivity);
       s.offset_corr_c = static_cast<float>(sysj["offset_corr_c"] | s.offset_corr_c);
       s.mi48_spi_hz = static_cast<uint32_t>(sysj["mi48_spi_hz"] | s.mi48_spi_hz);
+      s.mi48_ready_poll = static_cast<int>(sysj["mi48_ready_poll"] | s.mi48_ready_poll);
       if (cfg_->saveSystem(s)) changed = true;
     }
 

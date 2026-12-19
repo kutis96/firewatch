@@ -20,6 +20,7 @@ void ConfigStore::clamp(SystemConfig& c) {
   if (c.mi48_header_mode != -1 && c.mi48_header_mode != 1) c.mi48_header_mode = 0;
   if (c.mi48_spi_hz < 100000) c.mi48_spi_hz = 100000;
   if (c.mi48_spi_hz > 40000000) c.mi48_spi_hz = 40000000;
+  if (c.mi48_ready_poll != 0 && c.mi48_ready_poll != 1) c.mi48_ready_poll = 0;
 }
 
 void ConfigStore::load() {
@@ -39,6 +40,7 @@ void ConfigStore::load() {
   system_.offset_corr_c      = p.getFloat("offc", 0.0f);
   system_.mi48_header_mode   = p.getInt("hdrmode", 0);
   system_.mi48_spi_hz        = static_cast<uint32_t>(p.getULong("spihz", 20000000));
+  system_.mi48_ready_poll    = p.getInt("rdypoll", 0);
   clamp(system_);
   p.end();
 
@@ -68,7 +70,8 @@ bool ConfigStore::saveSystem(const SystemConfig& c) {
             p.putFloat("emis", cc.emissivity) == 0 &&
             p.putFloat("offc", cc.offset_corr_c) == 0 &&
             p.putInt("hdrmode", cc.mi48_header_mode) == 0 &&
-            p.putULong("spihz", cc.mi48_spi_hz) == 0;
+            p.putULong("spihz", cc.mi48_spi_hz) == 0 &&
+            p.putInt("rdypoll", cc.mi48_ready_poll) == 0;
   p.end();
   if (ok) system_ = cc;
   return ok;

@@ -21,6 +21,7 @@ struct SystemConfig {
   float offset_corr_c = 0.0f;        // whole-frame offset correction, deg C
   int mi48_header_mode = 0;          // 0 = auto-detect via EVK_TEST, 1 = force on, -1 = force off
   uint32_t mi48_spi_hz = 20000000;  // SPI readout clock (wiring-experiment knob)
+  int mi48_ready_poll = 0;          // 0 = D_READY pin, 1 = poll STATUS.DATA_READY over I2C
 };
 
 struct WifiConfig {

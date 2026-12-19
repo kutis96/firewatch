@@ -30,6 +30,7 @@ private:
   CameraCaps caps_{"mi48", 80, 62, 25.5f, true};
   uint16_t pixels_ = 80 * 62;
   bool header_ = false;   // decided in begin() via EVK_TEST + cfg override
+  bool ready_poll_ = false; // true = gate on STATUS.DATA_READY (I2C), not the D_READY pin
   float maxfps_ = 25.5f;
   uint8_t divisor_ = 1;
 

@@ -150,6 +150,15 @@ bool MI48::begin(const BackendCfg& cfg) {
     return false;
   }
 
+  uint8_t fw1 = 0, fw2 = 0;
+  if (regRead(REG_FW_VERSION_1, fw1) && regRead(REG_FW_VERSION_2, fw2)) {
+    FW_LOG(FW_L_INFO, "cam", "module firmware: %u.%u (STATUS.DATA_READY polling needs >= 2.1)",
+           (unsigned)fw1, (unsigned)fw2);
+  }
+
+  ready_poll_ = (cfg.ready_poll == 1);
+  FW_LOG(FW_L_INFO, "cam", "frame gating: %s", ready_poll_ ? "STATUS.DATA_READY poll (I2C)" : "D_READY pin");
+
   // Camera type -> FPA shape (vendor demo: types 0/1/3/4 are 80x62, type 2 is 32x32).
   uint8_t type = 0;
   if (regRead(REG_SENXOR_TYPE, type)) {
@@ -198,15 +207,26 @@ float MI48::actualFps() const {
 }
 
 bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
-  // Wait for D_READY. The ISR fires on the rising edge; also honor a frame
-  // that is already latched (pin high without an observed edge).
+  // Wait for frame-ready. Two mechanisms (mi48_ready_poll):
+  //   pin:    D_READY rising edge via ISR; also honor a latched-high pin.
+  //   poll:   STATUS.DATA_READY bit over I2C — the vendor demo's fallback
+  //           when no DATA_READY pin is wired (needs module fw >= 2.1).
   uint32_t t0 = millis();
-  while (!ready_flag_) {
-    if (digitalRead(PIN_CAM_READY) == HIGH) ready_flag_ = true;
-    if (millis() - t0 > timeout_ms) return false;
-    delay(1);
+  if (ready_poll_) {
+    for (;;) {
+      uint8_t st = 0;
+      if (regRead(REG_STATUS, st) && (st & ST_DATA_READY)) break;
+      if (millis() - t0 > timeout_ms) return false;
+      delay(1);
+    }
+  } else {
+    while (!ready_flag_) {
+      if (digitalRead(PIN_CAM_READY) == HIGH) ready_flag_ = true;
+      if (millis() - t0 > timeout_ms) return false;
+      delay(1);
+    }
+    ready_flag_ = false;
   }
-  ready_flag_ = false;
 
   digitalWrite(PIN_CAM_CS, LOW);
   delayMicroseconds(50); // CS setup before the first clock

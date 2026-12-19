@@ -92,6 +92,13 @@ pio run -t uploadfs        # web UI assets → LittleFS
   analysis, API reference, bring-up findings.
 - `docs/pinout-review.md` — GPIO/strapping pin selection worksheet.
 
+## Attribution
+
+This project was implemented by an AI agent running on the LM Studio Bionic
+harness — models **Qwen4 35B A3B** and **Qwen3.8 27B** — from initial design
+through firmware, web UI, and hardware bring-up (wiring verification, flashing,
+serial-log debugging against real hardware, directed by the project owner).
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Source files carry SPDX identifiers.

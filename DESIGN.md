@@ -80,12 +80,19 @@ sensor is a **Meridian Innovation MI48xx**, "SenXor"):
 | Size | 45 × 22 mm |
 
 **Data format.** SPI emits `uint16` words where `T_K = raw / 10` — i.e.
-raw is *Kelvin × 10*, exactly our canonical form (§1.3). Depending on board
-variant the SPI stream may be prefixed by an 8-word frame header
-(`FRCNT, SXVDD, SXTA, TIME×2, MAXV, MINV, CRC`), CRC being
-CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflect, xorout 0). The
-driver auto-detects header presence (I²C `EVK_TEST` register / `MODE`
-`NO_HEADER` bit) and validates via the frame counter and CRC.
+raw is *Kelvin × 10*, exactly our canonical form (§1.3). **Verified on
+hardware (2026-12-19):** the Waveshare module emits an **80-word frame
+header** per frame when header mode is on: words 0–7 are the public fields
+(`FRCNT, SXVDD, SXTA, TIME×2, MAXV, MINV, CRC`), words 8–79 are reserved
+padding (mostly zero). All 80 must be clocked out per frame — `D_READY`
+stays high until a full 5040-word frame has been read and deasserts after,
+so short reads desynchronize the stream. The header CRC is
+CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflect, xorout 0) over
+the pixel payload only — with one quirk verified against a captured frame:
+each 16-bit word is fed to the CRC engine in **little-endian byte order**
+(lo, hi), even though SPI transmits MSB-first. The driver auto-detects
+header presence (I²C `EVK_TEST` register / `MODE` `NO_HEADER` bit) and
+validates via the frame counter (monotonic +1 per frame) and CRC.
 
 **Relevant MI48 registers** (from the demo driver): `SENXOR_POWERUP`,
 `FRAME_MODE` (0xB1, continuous stream), `FRAME_RATE` (0xB4 — a *divisor*:
@@ -94,11 +101,19 @@ actual fps ≈ 25.5 / divisor), `STATUS` (0xB6, incl. `READOUT_TOO_SLOW`,
 `SENS_FACTOR` (0xC2), `EMISSIVITY` (0xCA), `OFFSET_CORR` (0xCB),
 filter controls (0xD0–0xD3).
 
-**Open bring-up items** (verify against real hardware):
-- Maximum reliable SPI clock (start conservative, raise).
-- Pixel raster order on the wire (assume row-major 80×62; verify).
-- Header presence and I²C pull-ups on the retail HAT.
-- `D_READY` behavior at module power-on (drives our pull-down decision).
+**Bring-up results** (verified on real hardware, 2026-12-19):
+- SPI clock: 20 MHz works over bench jumper wires; `mi48_spi_hz` remains a
+  runtime knob for noisier wiring.
+- Pixel raster: row-major 80×62 confirmed (CRC validates the full payload;
+  scene MAX/MIN in the header match pixel range).
+- Header: present on this module (`EVK_TEST`=0xFF), always 80 words — see
+  data format above. I²C works with external 4.7 k pull-ups.
+- `D_READY`: one pulse per captured frame (~25.4 Hz at divisor 1); stays
+  high until the full frame is clocked out, then deasserts. No pull-down
+  needed (module drives it push-pull).
+- Module firmware: 3.2.13 (`FW_VERSION_1` nibble-packed major.minor,
+  `FW_VERSION_2` build). `STATUS.DATA_READY` polling available as an
+  alternative gate (`mi48_ready_poll`).
 
 ### 2.2 MCU: ESP32-WROOM-32
 

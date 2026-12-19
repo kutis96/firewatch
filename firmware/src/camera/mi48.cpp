@@ -23,7 +23,7 @@ constexpr uint8_t REG_OFFSET_CORR   = 0xCB; // RW whole-frame offset correction 
 // FRAME_MODE bits
 constexpr uint8_t MODE_SINGLE_FRAME    = 0x01;
 constexpr uint8_t MODE_CONTINUOUS      = 0x02;
-constexpr uint8_t MODE_NO_HEADER       = 0x20; // skip the 8-word SPI frame header
+constexpr uint8_t MODE_NO_HEADER       = 0x20; // skip the 80-word SPI frame header
 
 // STATUS flags
 constexpr uint8_t ST_READOUT_TOO_SLOW = 0x02;
@@ -32,9 +32,13 @@ constexpr uint8_t ST_CAPTURE_ERROR    = 0x08;
 constexpr uint8_t ST_DATA_READY       = 0x10;
 constexpr uint8_t ST_BOOTING_UP       = 0x20;
 
-// SPI frame header layout (present only in bridge/EVK mode)
-constexpr size_t HDR_WORDS = 8; // FRCNT, SXVDD, SXTA, TIME x2, MAXV, MINV, CRC
-constexpr size_t HDR_CRC   = 7;
+// SPI frame header: ALWAYS 80 words when present (vendor demo:
+// size_in_words += cols, cols = fpa_shape[0] = 80). The first 8 are the
+// public fields; words 8..79 are reserved padding. All 80 must be clocked
+// out per frame or D_READY never deasserts (module counts toward full-frame
+// readout) and every other window lands mid-frame.
+constexpr size_t HDR_WORDS = 80;
+constexpr size_t HDR_CRC   = 7; // CRC-16/CCITT-FALSE over the pixel payload
 
 constexpr uint8_t I2C_ADDR = 0x40; // default per Waveshare wiki (0x41 via 0R option)
 
@@ -152,8 +156,9 @@ bool MI48::begin(const BackendCfg& cfg) {
 
   uint8_t fw1 = 0, fw2 = 0;
   if (regRead(REG_FW_VERSION_1, fw1) && regRead(REG_FW_VERSION_2, fw2)) {
-    FW_LOG(FW_L_INFO, "cam", "module firmware: %u.%u (STATUS.DATA_READY polling needs >= 2.1)",
-           (unsigned)fw1, (unsigned)fw2);
+    // FW_VERSION_1 packs major/minor in nibbles (vendor get_fw_version()).
+    FW_LOG(FW_L_INFO, "cam", "module firmware: %u.%u.%u (STATUS.DATA_READY polling needs >= 2.1)",
+           (unsigned)(fw1 >> 4), (unsigned)(fw1 & 0x0F), (unsigned)fw2);
   }
 
   ready_poll_ = (cfg.ready_poll == 1);
@@ -244,11 +249,13 @@ bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
   SPI.endTransaction();
 
   if (header_) {
-    // CRC-16/CCITT-FALSE over the pixel payload bytes in wire order.
+    // CRC-16/CCITT-FALSE over the pixel payload. Quirk verified against a
+    // captured frame: the module feeds each 16-bit word to its CRC engine in
+    // LITTLE-endian byte order (lo, hi) even though SPI transmits MSB-first.
     uint16_t crc = 0xFFFF;
     for (uint16_t i = 0; i < pixels_; i++) {
-      const uint8_t hi = out[i] >> 8, lo = out[i] & 0xFF;
-      for (const uint8_t b : {hi, lo}) {
+      const uint8_t lo = out[i] & 0xFF, hi = out[i] >> 8;
+      for (const uint8_t b : {lo, hi}) {
         crc ^= static_cast<uint16_t>(b) << 8;
         for (int k = 0; k < 8; k++)
           crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021) : static_cast<uint16_t>(crc << 1);

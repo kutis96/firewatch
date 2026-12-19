@@ -66,6 +66,27 @@ let octx = off.getContext("2d");
 let prevIdx = -1;
 let drops = 0;
 let fpsCount = 0, fpsShown = 0, lastFpsT = Date.now();
+let rulesCache = []; // rule ROIs drawn as overlays (refreshed by loadRules)
+
+// ROI outlines live on the display canvas, after the nearest-neighbor blit:
+// crisp 1-2 px lines regardless of sensor resolution. Dashed white = normal,
+// solid red = rule is in ALARM. Full-frame ROIs are skipped (they would just
+// trace the canvas edge).
+function drawRoiOverlays() {
+  if (!rulesCache.length) return;
+  const W = view.width, H = view.height;
+  vctx.save();
+  for (const r of rulesCache) {
+    const roi = r.roi || { x: 0, y: 0, w: 1, h: 1 };
+    if (roi.x <= 0 && roi.y <= 0 && roi.w >= 1 && roi.h >= 1) continue;
+    const alarm = r.state === "alarm";
+    vctx.strokeStyle = alarm ? "#ff2222" : "rgba(255, 255, 255, 0.85)";
+    vctx.lineWidth = alarm ? 2 : 1;
+    vctx.setLineDash(alarm ? [] : [4, 3]);
+    vctx.strokeRect(roi.x * W + 0.5, roi.y * H + 0.5, roi.w * W - 1, roi.h * H - 1);
+  }
+  vctx.restore();
+}
 
 function renderFrame(w, h, px) {
   if (off.width !== w || off.height !== h) { off.width = w; off.height = h; }
@@ -90,6 +111,7 @@ function renderFrame(w, h, px) {
   octx.putImageData(img, 0, 0);
   vctx.imageSmoothingEnabled = false; // honest nearest-neighbor upscale
   vctx.drawImage(off, 0, 0, view.width, view.height);
+  drawRoiOverlays();
 }
 
 function onWsMessage(ev) {
@@ -130,6 +152,7 @@ function connectWs() {
 let editingId = null;
 async function loadRules() {
   const rules = await api("GET", "/api/rules");
+  rulesCache = rules; // keep the live-view ROI overlays in sync
   const ul = $("rulelist");
   ul.innerHTML = "";
   for (const r of rules) {
@@ -275,6 +298,12 @@ async function refreshEvents() {
 }
 $("ev-refresh").onclick = refreshEvents;
 
+// Rule state (NORMAL/ALARM) lives on the device; refresh just the overlay
+// cache on a slow tick — no DOM churn while the user edits the rules form.
+async function refreshRuleStates() {
+  try { rulesCache = await api("GET", "/api/rules"); } catch (_) {}
+}
+
 // ---------- network badge / setup banner ----------
 async function refreshNet() {
   try {
@@ -293,5 +322,5 @@ $("rangemode").onchange = () => $("fixedrange").classList.toggle("hidden", $("ra
 (async function init() {
   await Promise.allSettled([loadRules(), loadConfig(), refreshEvents(), refreshNet()]);
   connectWs();
-  setInterval(refreshNet, 15000);
+  setInterval(() => { refreshNet(); refreshRuleStates(); }, 15000);
 })();

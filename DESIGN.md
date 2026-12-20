@@ -520,9 +520,10 @@ frameworks, no build step:
   (256 entries × RGB; ironbow default, plus jet/grayscale) → offscreen canvas
   at sensor resolution (dims read from the frame header) → nearest-neighbor
   `drawImage` upscale. Auto range (per frame) or fixed range. **Rotation
-  0/90/180/270°** is display-only (sensor placement in the real world); the
-  canvas axes swap for 90/270 and the blit transform matches the hit-test
-  mapping exactly.
+  0/90/180/270° and mirroring** are display-only (sensor placement in the
+  real world); the canvas axes swap for 90/270 and the blit transform
+  matches the hit-test mapping exactly, so overlays and drawn ROIs stay
+  glued to sensor pixels under any rotation/mirror combination.
 - **Pointer interaction** (all stored/handled in sensor space, so it survives
   rotation changes and sensor swaps):
   - hover tooltip: temperature (current display unit) + sensor pixel coords;

@@ -58,8 +58,16 @@
             <option value="270">270° CW</option>
           </select>
         </label>
+        <label>Mirror
+          <select id="mirror">
+            <option value="0">None</option>
+            <option value="1">Horizontal</option>
+            <option value="2">Vertical</option>
+            <option value="3">Both</option>
+          </select>
+        </label>
         <div class="actions"><button type="button" id="clr-markers">Clear markers</button></div>
-        <p class="hint" id="livehint">Hover: temperature · Click: add/remove marker · Drag: draw a rule ROI. Rotation is display-only — rules always evaluate in sensor space.</p>
+        <p class="hint" id="livehint">Hover: temperature · Click: add/remove marker · Drag: draw a rule ROI. Rotation and mirror are display-only — rules always evaluate in sensor space.</p>
         <p class="hint">Raw thermal frames over WebSocket; the browser does all colorizing. Dropped frames are by design (latest wins).</p>
       </div>
     </div>

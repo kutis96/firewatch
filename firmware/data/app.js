@@ -76,6 +76,7 @@ let rulesCache = []; // rule ROIs drawn as overlays (refreshed by loadRules)
 const UP = 8; // upscale factor: sensor pixel -> UP×UP canvas block
 let rot = parseInt(localStorage.getItem("fw_rot") || "0", 10) % 360;
 if (![0, 90, 180, 270].includes(rot)) rot = 0;
+let mirror = parseInt(localStorage.getItem("fw_mirror") || "0", 10) & 3; // bit0: horizontal, bit1: vertical
 let frameData = { w: 0, h: 0, px: null }; // latest frame, sensor space
 let markers = loadMarkers();               // [{x,y}] normalized sensor space
 let pendingRoi = null;                     // {x,y,w,h} normalized, drawn while adjusting
@@ -86,10 +87,14 @@ function loadMarkers() {
 }
 function saveMarkers() { localStorage.setItem("fw_markers", JSON.stringify(markers)); }
 
-// Display-canvas pixel -> sensor pixel (exact inverse of the blit transform)
+// Display-canvas pixel -> sensor pixel (exact inverse of the blit transform).
+// Mirror is applied first (display-space flip), then the rotation mapping —
+// same composition the blit transform uses, so overlays stay glued to pixels.
 function canvasToSensor(mx, my) {
   const W = frameData.w, H = frameData.h;
   if (!W || !frameData.px) return null;
+  if (mirror & 1) mx = view.width - 1 - mx;
+  if (mirror & 2) my = view.height - 1 - my;
   const cx = Math.floor(mx / UP), cy = Math.floor(my / UP);
   let sx, sy;
   if (rot === 90)       { sx = cy;          sy = H - 1 - cx; }
@@ -99,13 +104,19 @@ function canvasToSensor(mx, my) {
   return [Math.min(W - 1, Math.max(0, sx)), Math.min(H - 1, Math.max(0, sy))];
 }
 
-// Sensor pixel -> display-canvas pixel (top-left of the UP×UP block)
+// Sensor pixel -> display-canvas pixel (top-left of the UP×UP block).
+// Flips are involutions, so applying the same mirror at the end yields the
+// exact inverse of canvasToSensor.
 function sensorToCanvas(sx, sy) {
   const W = frameData.w, H = frameData.h;
-  if (rot === 90)  return [(H - 1 - sy) * UP, sx * UP];
-  if (rot === 180) return [(W - 1 - sx) * UP, (H - 1 - sy) * UP];
-  if (rot === 270) return [sy * UP, (W - 1 - sx) * UP];
-  return [sx * UP, sy * UP];
+  let dx, dy;
+  if (rot === 90)       { dx = (H - 1 - sy) * UP; dy = sx * UP; }
+  else if (rot === 180) { dx = (W - 1 - sx) * UP; dy = (H - 1 - sy) * UP; }
+  else if (rot === 270) { dx = sy * UP;            dy = (W - 1 - sx) * UP; }
+  else                   { dx = sx * UP;            dy = sy * UP; }
+  if (mirror & 1) dx = view.width - 1 - dx;
+  if (mirror & 2) dy = view.height - 1 - dy;
+  return [dx, dy];
 }
 
 // Stroke an axis-aligned rect given in sensor-pixel coords (fractions ok);
@@ -196,10 +207,15 @@ function renderFrame(w, h, px) {
   vctx.imageSmoothingEnabled = false; // honest nearest-neighbor upscale
   // Rotation via transform: keeps the blit hardware-fast and exactly aligned
   // with sensorToCanvas()/canvasToSensor() used for overlays and hit-testing.
-  if (rot === 90) vctx.setTransform(0, UP, -UP, 0, dw, 0);
-  else if (rot === 180) vctx.setTransform(-UP, 0, 0, -UP, dw, dh);
-  else if (rot === 270) vctx.setTransform(0, -UP, UP, 0, 0, dh);
-  else vctx.setTransform(UP, 0, 0, UP, 0, 0);
+  let a = UP, b = 0, c = 0, d = UP, e = 0, f = 0;
+  if (rot === 90)       { a = 0; b = UP; c = -UP; d = 0; e = dw; }
+  else if (rot === 180) { a = -UP; d = -UP; e = dw; f = dh; }
+  else if (rot === 270) { b = -UP; c = UP; f = dh; }
+  // Mirror = display-space flip composed onto the rotation transform:
+  // negate the affected axis coefficient and fold the offset accordingly.
+  if (mirror & 1) { a = -a; c = -c; e = dw - e; }
+  if (mirror & 2) { b = -b; d = -d; f = dh - f; }
+  vctx.setTransform(a, b, c, d, e, f);
   vctx.drawImage(off, 0, 0);
   vctx.setTransform(1, 0, 0, 1, 0, 0);
   drawOverlays();
@@ -296,6 +312,11 @@ $("rot").value = String(rot);
 $("rot").onchange = () => {
   rot = parseInt($("rot").value, 10) % 360;
   localStorage.setItem("fw_rot", String(rot));
+};
+$("mirror").value = String(mirror);
+$("mirror").onchange = () => {
+  mirror = parseInt($("mirror").value, 10) & 3;
+  localStorage.setItem("fw_mirror", String(mirror));
 };
 $("clr-markers").onclick = () => { markers = []; saveMarkers(); };
 

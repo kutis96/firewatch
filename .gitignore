@@ -3,6 +3,11 @@
 *.log
 pio_out.txt
 
+# Machine-local host toolchain shims for native unit tests (see
+# firmware/test-native.sh) — specific to this workstation, never published
+firmware/.local/
+firmware/test-native.sh
+
 # generated build provenance header (scripts/build_info.py)
 firmware/src/build_info.h
 

@@ -18,11 +18,11 @@ void ruleToJson(const Rule& r, JsonVariant v) {
   roi["y"] = r.roi_y;
   roi["w"] = r.roi_w;
   roi["h"] = r.roi_h;
-  v["threshold_hi"] = r.thr_hi_canon; // canonical u16 K x 10 (DESIGN.md §4.1)
-  v["threshold_lo"] = r.thr_lo_canon;
-  v["dwell_ms"] = r.dwell_ms;
-  v["cooldown_ms"] = r.cooldown_ms;
-  v["fire_on_resolve"] = r.fire_on_resolve;
+  v["threshold_hi"] = r.thr.hi; // canonical u16 K x 10 (DESIGN.md §4.1)
+  v["threshold_lo"] = r.thr.lo;
+  v["dwell_ms"] = r.thr.dwell_ms;
+  v["cooldown_ms"] = r.thr.cooldown_ms;
+  v["fire_on_resolve"] = r.thr.fire_on_resolve;
 
   JsonObject wh = v["webhook"].to<JsonObject>();
   wh["url"] = r.webhook.url.c_str();
@@ -60,18 +60,18 @@ bool ruleFromJson(const JsonVariant& v, Rule& r) {
     r.roi_x = r.roi_y = 0; r.roi_w = r.roi_h = 1; // fall back to full frame
   }
 
-  r.thr_hi_canon = v["threshold_hi"] | celsiusToCanon(85.0f);
-  r.thr_lo_canon = v["threshold_lo"] | (r.thr_hi_canon - 50);
-  if (r.thr_lo_canon >= r.thr_hi_canon) return false; // hysteresis band must be positive
-  if (r.thr_hi_canon < 10 || r.thr_hi_canon > 6553) return false;
+  r.thr.hi = v["threshold_hi"] | celsiusToCanon(85.0f);
+  r.thr.lo = v["threshold_lo"] | (r.thr.hi - 50);
+  if (r.thr.lo >= r.thr.hi) return false; // hysteresis band must be positive
+  if (r.thr.hi < 10 || r.thr.hi > 6553) return false;
 
-  r.dwell_ms = v["dwell_ms"] | 500;
-  if (r.dwell_ms < 10) r.dwell_ms = 10;
-  if (r.dwell_ms > 60000) r.dwell_ms = 60000;
-  r.cooldown_ms = v["cooldown_ms"] | 60000;
-  if (r.cooldown_ms < 1000) r.cooldown_ms = 1000;
-  if (r.cooldown_ms > 3600000) r.cooldown_ms = 3600000;
-  r.fire_on_resolve = v["fire_on_resolve"] | true;
+  r.thr.dwell_ms = v["dwell_ms"] | 500;
+  if (r.thr.dwell_ms < 10) r.thr.dwell_ms = 10;
+  if (r.thr.dwell_ms > 60000) r.thr.dwell_ms = 60000;
+  r.thr.cooldown_ms = v["cooldown_ms"] | 60000;
+  if (r.thr.cooldown_ms < 1000) r.thr.cooldown_ms = 1000;
+  if (r.thr.cooldown_ms > 3600000) r.thr.cooldown_ms = 3600000;
+  r.thr.fire_on_resolve = v["fire_on_resolve"] | true;
 
   const JsonVariant wh = v["webhook"];
   r.webhook.url = wh["url"] | "";
@@ -102,8 +102,6 @@ void RulesStore::begin() {
     r.id = "example";
     r.name = "Example: full-frame max temperature";
     r.metric = "max";
-    r.thr_hi_canon = celsiusToCanon(85.0f);
-    r.thr_lo_canon = celsiusToCanon(80.0f);
     r.webhook.url = "http://192.168.1.1/api/shutdown";
     rules_.push_back(r);
     save();
@@ -190,20 +188,14 @@ bool RulesStore::remove(const String& id) {
 RuleEvent RulesStore::evaluate(Rule& r, const EvalContext& ctx) {
   if (!r.enabled || !ctx.pixels) return RuleEvent::NONE;
 
-  // ROI bounds in pixel space (normalized coords -> resolution independent).
-  uint16_t x0 = static_cast<uint16_t>(constrain(r.roi_x * ctx.w, 0.0f, ctx.w - 1));
-  uint16_t y0 = static_cast<uint16_t>(constrain(r.roi_y * ctx.h, 0.0f, ctx.h - 1));
-  // std::min requires identical argument types; clamp manually instead.
-  const size_t fx1 = static_cast<size_t>((r.roi_x + r.roi_w) * ctx.w);
-  const size_t fy1 = static_cast<size_t>((r.roi_y + r.roi_h) * ctx.h);
-  uint16_t x1 = fx1 < ctx.w ? static_cast<uint16_t>(fx1) : ctx.w;
-  uint16_t y1 = fy1 < ctx.h ? static_cast<uint16_t>(fy1) : ctx.h;
-  if (x1 <= x0 || y1 <= y0) { x0 = 0; y0 = 0; x1 = ctx.w; y1 = ctx.h; }
+  // ROI bounds in pixel space (pure, host-tested: core/rule_logic.h).
+  const fw::RoiPixels roi = fw::roiToPixels(r.roi_x, r.roi_y, r.roi_w, r.roi_h,
+                                            ctx.w, ctx.h);
 
   int32_t val = 0;
   uint32_t sum = 0, n = 0;
-  for (uint16_t y = y0; y < y1; y++) {
-    for (uint16_t x = x0; x < x1; x++) {
+  for (uint32_t y = roi.y0; y < roi.y1; y++) {
+    for (uint32_t x = roi.x0; x < roi.x1; x++) {
       const int32_t v = ctx.pixels[y * ctx.w + x];
       if (n == 0 || v > val) val = v;
       sum += v;
@@ -214,32 +206,7 @@ RuleEvent RulesStore::evaluate(Rule& r, const EvalContext& ctx) {
   if (r.metric == "mean") val = static_cast<int32_t>(sum / n);
 
   // State machine (DESIGN.md §5.2): hysteresis + dwell + cooldown.
-  switch (r.state) {
-    case Rule::State::NORMAL:
-      if (val >= r.thr_hi_canon) {
-        if (r.since_hi_ms == 0) {
-          r.since_hi_ms = ctx.now_ms; // anchor dwell accumulation
-        } else if (ctx.now_ms - r.since_hi_ms >= r.dwell_ms) {
-          r.state = Rule::State::ALARM;
-          r.last_fire_ms = ctx.now_ms;
-          return RuleEvent::ALARM;
-        }
-      } else {
-        r.since_hi_ms = 0; // dropped below hi: restart accumulation
-      }
-      break;
-
-    case Rule::State::ALARM:
-      if (val <= r.thr_lo_canon) {
-        r.state = Rule::State::NORMAL;
-        r.since_hi_ms = 0;
-        return r.fire_on_resolve ? RuleEvent::RESOLVE : RuleEvent::NONE;
-      }
-      if (ctx.now_ms - r.last_fire_ms >= r.cooldown_ms) {
-        r.last_fire_ms = ctx.now_ms; // still hot: re-fire within cooldown bounds
-        return RuleEvent::ALARM;
-      }
-      break;
-  }
-  return RuleEvent::NONE;
+  // The transition logic itself is the pure fw::ruleAdvance — unit-tested
+  // on the host under env:native.
+  return fw::ruleAdvance(r.rt, r.thr, val, ctx.now_ms);
 }

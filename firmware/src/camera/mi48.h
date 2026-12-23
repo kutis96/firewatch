@@ -3,6 +3,7 @@
 // FireWatch — MI48xx (SenXor) backend for the Waveshare Thermal Camera Module.
 // Protocol ported from the vendor demo (pysenxor/mi48.py); see DESIGN.md §2.1/§3.4.
 
+#include <Arduino.h> // MSBFIRST & friends (backend_i.h is deliberately Arduino-free)
 #include <SPI.h>
 
 #include "camera/backend_i.h"

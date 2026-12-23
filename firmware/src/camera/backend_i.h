@@ -5,8 +5,12 @@
 // Contract: every backend normalizes sensor-specific raw data into the
 // canonical form (uint16, Kelvin x 10) inside readFrame(). The pipeline,
 // rule engine, wire protocol and UI never learn which sensor is attached.
+//
+// Deliberately Arduino-free (plain <cstdint> only): the interface — and the
+// dummy backend built against it (DESIGN.md §10 M2) — compiles for the host
+// too, so backend contract tests run under env:native.
 
-#include <Arduino.h>
+#include <cstdint>
 
 struct CameraCaps {
   const char* name;      // "mi48", later "mlx90640", ...

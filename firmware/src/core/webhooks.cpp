@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "core/webhooks.h"
+#include "core/template.h"
 #include "fw_log.h"
 
-#include <WiFi.h>       // WiFiClient + macAddress (deviceId)
+#include <WiFi.h>       // WiFiClient
+#include <Network.h>    // global `Network` (NetworkManager): MAC is valid pre-connection
 #include <HTTPClient.h>
 #include <time.h>
 
@@ -10,7 +12,9 @@ namespace {
 String deviceId() {
   static String id;
   if (id.length() == 0) {
-    const String mac = WiFi.macAddress(); // e.g. AA:BB:CC:DD:EE:FF
+    // Network.macAddress() (not WiFi.macAddress()): the latter returns all
+    // zeroes until a STA connection exists (bring-up finding, DESIGN.md §12).
+    const String mac = Network.macAddress(); // e.g. AA:BB:CC:DD:EE:FF
     id = mac.substring(mac.indexOf(':') + 1); // "DD:EE:FF"
     for (auto& ch : id) if (ch == ':') ch = '-';
     id.toUpperCase();
@@ -18,42 +22,33 @@ String deviceId() {
   return id;
 }
 
-// {{placeholder}} substitution (DESIGN.md §6.2). Unknown tokens render empty.
+// {{placeholder}} substitution (DESIGN.md §6.2). Unknown tokens are left
+// untouched. The substitution itself is the pure fw::renderTemplate
+// (core/template.h) — unit-tested on the host under env:native.
 String renderTemplate(const String& tpl, const HookEvent& ev) {
-  struct P { const char* name; String value; };
   const time_t now = time(nullptr);
   char roi_buf[96];
   snprintf(roi_buf, sizeof(roi_buf), "%.3f,%.3f,%.3f,%.3f", ev.roi_x, ev.roi_y, ev.roi_w, ev.roi_h);
-  const P table[] = {
-    {"device_id", deviceId()},
-    {"rule_id", ev.rule_id},
-    {"rule_name", ev.rule_name},
-    {"event", ev.event_type},
-    {"state", String(ev.state)},
-    {"prev_state", String(ev.prev_state)},
-    {"roi", String(roi_buf)},
-    {"metric", ev.metric},
-    {"value", String(ev.value_canon)},
-    {"threshold_hi", String(ev.thr_hi)},
-    {"threshold_lo", String(ev.thr_lo)},
-    {"max", String(ev.max_raw)},
-    {"min", String(ev.min_raw)},
-    {"mean", String(ev.mean_raw)},
-    {"frame_index", String(ev.frame_index & 0xFFFF)}, // circular wire index (DESIGN.md §4.3)
-    {"ts_uptime_ms", String(ev.ts_uptime_ms)},
-    {"ts_epoch_s", now > 1700000000 ? String((uint32_t)now) : String("0")},
+  const fw::TemplateTokens tokens = {
+    {"device_id", deviceId().c_str()},
+    {"rule_id", ev.rule_id.c_str()},
+    {"rule_name", ev.rule_name.c_str()},
+    {"event", ev.event_type.c_str()},
+    {"state", ev.state},
+    {"prev_state", ev.prev_state},
+    {"roi", roi_buf},
+    {"metric", ev.metric.c_str()},
+    {"value", std::to_string(ev.value_canon)},
+    {"threshold_hi", std::to_string(ev.thr_hi)},
+    {"threshold_lo", std::to_string(ev.thr_lo)},
+    {"max", std::to_string(ev.max_raw)},
+    {"min", std::to_string(ev.min_raw)},
+    {"mean", std::to_string(ev.mean_raw)},
+    {"frame_index", std::to_string(ev.frame_index & 0xFFFF)}, // circular wire index (DESIGN.md §4.3)
+    {"ts_uptime_ms", std::to_string(ev.ts_uptime_ms)},
+    {"ts_epoch_s", now > 1700000000 ? std::to_string((uint32_t)now) : std::string("0")},
   };
-  String out = tpl;
-  for (const auto& p : table) {
-    const String token = String("{{") + p.name + "}}";
-    size_t pos = 0;
-    while ((pos = out.indexOf(token, pos)) != -1) { // Arduino String: -1 == not found
-      // No positional replace() in the core String class: splice manually.
-      out = out.substring(0, pos) + p.value + out.substring(pos + token.length());
-      pos += p.value.length(); // continue past the replacement (avoids re-scanning it)
-    }
-  }
-  return out;
+  return String(fw::renderTemplate(tpl.c_str(), tokens).c_str());
 }
 
 // v1 webhook verbs: GET/POST/PUT/PATCH. The core HTTPClient exposes no

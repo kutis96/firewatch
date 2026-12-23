@@ -657,12 +657,42 @@ firewatch/
 
 ## 10. Roadmap (v1.1+)
 
+Milestones below are agreed (user-confirmed 2026-12); order is deliberate —
+each one is independently shippable.
+
+- **M1 — Native unit tests + logic extraction.** `env:native`
+  (platform=native, Unity via `pio test -e native`), tests in `test/`.
+  Heavy logic lives in Arduino-free headers (`core/rule_logic.h`,
+  `core/crc16.h`, `core/template.h`, `camera/mi48_filter.h`) so it compiles
+  and runs on the host; the Arduino code stays a thin shell. Coverage targets:
+  rule state machine (hysteresis/dwell/cooldown), CRC-16/CCITT-FALSE (checked
+  against the datasheet check value 0x29B1), webhook body-template rendering,
+  filter control-byte packing, ROI clamping.
+- **M2 — Backend selection + dummy backend + envs.** Compile-time
+  `FW_BACKEND=mi48|dummy|mlx90640`; envs `esp32dev` (default),
+  `esp32dev_dummy`, later `esp32dev_mlx90640`. The dummy backend is a purely
+  synthetic *driver-level* implementation of the same interface as MI48
+  (gradient + moving Gaussian hotspot + noise, canonical K×10) — not a mock of
+  the SPI layer. Also compiled into the native tests as an executable contract
+  test for `ThermalBackend`.
+- **M3 — OTA, A/B.** Two app slots + otadata (partition table already reserves
+  room); ESPAsyncWebServer update endpoint behind the bearer token; rollback on
+  boot failure via the otadata boot count.
+- **M4 — Captive portal.** AP-mode-only DNS (UDP 53, answer all A queries with
+  192.168.4.1) so phones/OSes pop the setup page without knowing the IP. The
+  probe handlers (`/generate_204` etc.) already exist in server.cpp.
+- **M5 — HTTPS/wss — deferred** to a hardware revision with more headroom
+  (~40–60 KB heap vs ~70 KB free on the current build; user decision 2026-12).
+  Webhook HMAC signing is the better value-per-KB interim step.
+- **M6 — CI.** GitHub Actions: build all envs + `pio test -e native`.
+
+Later (no order committed):
+
 - MLX90640/MLX90642 backend (exercises the POLLED source path).
 - Rate-of-rise metric (`°C/s`) — likely the stronger early-warning signal for
   connector failures.
 - Webhook HMAC signing; multi-destination fan-out per rule.
 - Frame recording to SD (80×62 @ 25 fps ≈ 250 KB/s — feasible).
-- OTA updates; HTTPS-first deployment; CI (build firmware + lint UI).
 - Multi-camera aggregation on a host server (the WS/JSON protocol is designed
   to be forwarded as-is).
 

@@ -62,24 +62,24 @@ void rulesTask(void*) {
     EvalContext ctx{px, w, h, millis(), g_hub.generation()};
     for (size_t i = 0; i < g_rules.count(); i++) {
       Rule& r = g_rules.at(i);
-      const Rule::State prev_state = r.state; // evaluate() may transition r.state
+      const Rule::State prev_state = r.rt.state; // evaluate() may transition it
       const auto ev = RulesStore::evaluate(r, ctx);
       if (ev == RuleEvent::NONE) continue;
       FW_LOG(FW_L_WARN, "rule", "'%s' -> %s (max=%d.%u K, thr_hi=%d.%u K)",
              r.name.c_str(), (ev == RuleEvent::ALARM) ? "ALARM" : "NORMAL",
-             st.max_raw / 10, st.max_raw % 10, r.thr_hi_canon / 10, r.thr_hi_canon % 10);
+             st.max_raw / 10, st.max_raw % 10, r.thr.hi / 10, r.thr.hi % 10);
       HookEvent he{};
       he.rule_id = r.id;
       he.rule_name = r.name;
-      he.state = (r.state == Rule::State::ALARM) ? "ALARM" : "NORMAL";
+      he.state = (r.rt.state == Rule::State::ALARM) ? "ALARM" : "NORMAL";
       he.prev_state = (prev_state == Rule::State::ALARM) ? "ALARM" : "NORMAL";
       he.roi_x = r.roi_x; he.roi_y = r.roi_y; he.roi_w = r.roi_w; he.roi_h = r.roi_h;
       he.event_type = (ev == RuleEvent::ALARM) ? "alarm" : "resolve";
       he.metric = r.metric;
       // ROI metric value is recomputed here for the payload (full-frame stats as fallback).
       he.value_canon = st.max_raw;
-      he.thr_hi = r.thr_hi_canon;
-      he.thr_lo = r.thr_lo_canon;
+      he.thr_hi = r.thr.hi;
+      he.thr_lo = r.thr.lo;
       he.max_raw = st.max_raw;
       he.min_raw = st.min_raw;
       he.mean_raw = st.mean_raw;

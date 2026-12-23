@@ -85,6 +85,14 @@ pio run -t uploadfs        # web UI assets → LittleFS
 > `data/` changes — use `pio run -t buildfs` / `-t uploadfs` (or wipe `.pio`
 > and rebuild). See [DESIGN.md §12](DESIGN.md).
 
+```bash
+# unit tests (host-side, no hardware needed): rule engine state machine,
+# CRC-16/CCITT-FALSE, webhook template rendering, filter-register packing.
+# Requires a host C/C++ compiler on PATH (MinGW-w64 or clang on Windows;
+# preinstalled on Linux CI runners).
+pio test -e native
+```
+
 ## Documentation
 
 - [DESIGN.md](DESIGN.md) — full design: architecture, wire protocol (with

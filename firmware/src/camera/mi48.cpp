@@ -3,6 +3,8 @@
 
 #include "fw.h"    // pin map (DESIGN.md §2.4)
 #include "fw_log.h"
+#include "core/crc16.h"      // pure CRC-16/CCITT-FALSE (host-tested)
+#include "camera/mi48_filter.h" // pure FILTER_CONTROL packing (host-tested)
 
 #include <SPI.h>
 #include <Wire.h>
@@ -20,20 +22,12 @@ constexpr uint8_t REG_SENXOR_TYPE   = 0xBA; // RO camera type -> FPA shape
 constexpr uint8_t REG_EMISSIVITY    = 0xCA; // RW emissivity, integer percent
 constexpr uint8_t REG_OFFSET_CORR   = 0xCB; // RW whole-frame offset correction (0.05 K per LSB)
 
-// Filtering (datasheet v3.1.3, Tables 19-21). FILTER_CONTROL bits:
-//   bit0 TEMPORAL_ENABLE  bit1 TEMPORAL_INIT (write 1 whenever a new
-//   FILTER_SETTING_1 value is written; auto-clears after ~40 ms init)
-//   bit2 ROLL_AVG_ENABLE  bit5 MEDIAN_KERNEL_SELECT (0=3x3, 1=5x5)
-//   bit6 MEDIAN_ENABLE
+// Filtering (datasheet v3.1.3, Tables 19-21). The FILTER_CONTROL byte
+// layout (FC_* bits) lives in the pure, host-tested camera/mi48_filter.h.
 constexpr uint8_t REG_FILTER_CONTROL    = 0xD0;
 constexpr uint8_t REG_FILTER_SETTING_1L = 0xD1; // temporal strength, LSB
 constexpr uint8_t REG_FILTER_SETTING_1H = 0xD2; // temporal strength, MSB
 constexpr uint8_t REG_FILTER_SETTING_2  = 0xD3; // rolling-average N frames
-constexpr uint8_t FC_TEMPORAL_ENABLE = 0x01;
-constexpr uint8_t FC_TEMPORAL_INIT   = 0x02;
-constexpr uint8_t FC_ROLLAVG_ENABLE  = 0x04;
-constexpr uint8_t FC_MEDIAN_KERNEL   = 0x20; // bit5: 0=3x3, 1=5x5
-constexpr uint8_t FC_MEDIAN_ENABLE   = 0x40;
 
 // FRAME_MODE bits
 constexpr uint8_t MODE_SINGLE_FRAME    = 0x01;
@@ -62,18 +56,6 @@ constexpr uint8_t I2C_ADDR = 0x40; // default per Waveshare wiki (0x41 via 0R op
 // configurable via mi48_spi_hz (NVS + /api/config) for wiring experiments.
 
 MI48* self_ = nullptr; // ISR trampoline target
-
-uint16_t crc16CcittFalse(const uint8_t* data, size_t len) {
-  uint16_t crc = 0xFFFF; // CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflect
-  for (size_t i = 0; i < len; i++) {
-    crc ^= static_cast<uint16_t>(data[i]) << 8;
-    for (int b = 0; b < 8; b++) {
-      crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021)
-                           : static_cast<uint16_t>(crc << 1);
-    }
-  }
-  return crc;
-}
 
 uint16_t readWord() {
   // Module emits MSB-first 16-bit words. Read as two explicit bytes so the
@@ -135,12 +117,7 @@ bool MI48::setFilters(const FilterCfg& f) {
   ok &= regWrite(REG_FILTER_SETTING_1H, static_cast<uint8_t>((f.temporal_strength >> 8) & 0xFF));
   ok &= regWrite(REG_FILTER_SETTING_2, static_cast<uint8_t>(f.rollavg_frames));
 
-  uint8_t ctrl = 0;
-  if (f.temporal_enable) ctrl |= FC_TEMPORAL_ENABLE;
-  ctrl |= FC_TEMPORAL_INIT; // init the temporal filter with the new strength
-  if (f.rollavg_enable)   ctrl |= FC_ROLLAVG_ENABLE;
-  if (f.median_kernel)     ctrl |= FC_MEDIAN_KERNEL;
-  if (f.median_enable)     ctrl |= FC_MEDIAN_ENABLE;
+  const uint8_t ctrl = fw::packFilterCtrl(f); // pure, host-tested
   ok &= regWrite(REG_FILTER_CONTROL, ctrl);
 
   FW_LOG(FW_L_INFO, "cam", "filters: temporal=%d strength=%u rollavg=%d n=%u median=%s ctrl=0x%02X -> %s",
@@ -290,18 +267,9 @@ bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
   SPI.endTransaction();
 
   if (header_) {
-    // CRC-16/CCITT-FALSE over the pixel payload. Quirk verified against a
-    // captured frame: the module feeds each 16-bit word to its CRC engine in
-    // LITTLE-endian byte order (lo, hi) even though SPI transmits MSB-first.
-    uint16_t crc = 0xFFFF;
-    for (uint16_t i = 0; i < pixels_; i++) {
-      const uint8_t lo = out[i] & 0xFF, hi = out[i] >> 8;
-      for (const uint8_t b : {lo, hi}) {
-        crc ^= static_cast<uint16_t>(b) << 8;
-        for (int k = 0; k < 8; k++)
-          crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021) : static_cast<uint16_t>(crc << 1);
-      }
-    }
+    // CRC-16/CCITT-FALSE over the pixel payload (pure, host-tested;
+    // word order quirk documented in core/crc16.h).
+    const uint16_t crc = fw::crc16WordsLE(out, pixels_);
     if (crc != hdr[HDR_CRC]) {
       crc_errors_++;
       FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "frame CRC mismatch (%lu so far, hdr FRCNT=%u) - wiring/SPI clock too fast?",

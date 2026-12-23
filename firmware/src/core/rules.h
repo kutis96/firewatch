@@ -11,6 +11,7 @@
 #include <ArduinoJson.h>
 
 #include "fw.h"
+#include "core/rule_logic.h"
 
 struct WebhookHeader { char name[32] = ""; char value[80] = ""; };
 
@@ -28,22 +29,19 @@ struct Rule {
   String metric = "max";   // v1: "max" | "mean" over ROI ("rise" reserved for v1.1)
   float roi_x = 0.0f, roi_y = 0.0f, roi_w = 1.0f, roi_h = 1.0f; // normalized 0..1
 
-  int32_t thr_hi_canon = celsiusToCanon(85.0f);
-  int32_t thr_lo_canon = celsiusToCanon(80.0f); // hysteresis low bound (default band: 5 K)
-  uint32_t dwell_ms = 500;      // must exceed hi for this long before firing
-  uint32_t cooldown_ms = 60000; // min interval between repeated ALARM firings
-  bool fire_on_resolve = true;
+  // Heavy logic lives in Arduino-free core/rule_logic.h (host-testable,
+  // DESIGN.md §10 M1). These defaults match the v1 flat fields:
+  // hi=85 C, lo=80 C, dwell 500 ms, cooldown 60 s.
+  fw::RuleThresholds thr{ celsiusToCanon(85.0f), celsiusToCanon(80.0f), 500, 60000, true };
+  fw::RuleRuntime rt{};       // runtime state (not persisted)
 
   WebhookCfg webhook{};
 
-  // ---- runtime state (not persisted) ----
-  enum class State { NORMAL, ALARM };
-  State state = State::NORMAL;
-  uint32_t since_hi_ms = 0;   // anchor for dwell accumulation
-  uint32_t last_fire_ms = 0;
+  // Legacy alias so existing `Rule::State::ALARM` references keep working.
+  using State = fw::RuleState;
 };
 
-enum class RuleEvent { NONE, ALARM, RESOLVE };
+using RuleEvent = ::fw::RuleEvent;
 
 struct EvalContext {
   const uint16_t* pixels; // canonical frame (K x 10)
@@ -66,7 +64,8 @@ public:
   Rule& at(size_t i) { return rules_[i]; }
   const Rule& at(size_t i) const { return rules_[i]; }
 
-  // Evaluate one rule against the current frame (DESIGN.md §5.2 state machine).
+  // Evaluate one rule against the current frame (DESIGN.md §5.2 state
+  // machine; the transition itself is the pure fw::ruleAdvance).
   static RuleEvent evaluate(Rule& r, const EvalContext& ctx);
 
 private:

@@ -70,15 +70,15 @@ HookEvent makeEvent(const Rule& r, const char* type, const EvalContext& ctx,
   HookEvent ev{};
   ev.rule_id = r.id;
   ev.rule_name = r.name;
-  const char* st_name = (r.state == Rule::State::ALARM) ? "ALARM" : "NORMAL";
+  const char* st_name = (r.rt.state == Rule::State::ALARM) ? "ALARM" : "NORMAL";
   ev.state = st_name;      // test events don't transition the state machine
   ev.prev_state = st_name;
   ev.roi_x = r.roi_x; ev.roi_y = r.roi_y; ev.roi_w = r.roi_w; ev.roi_h = r.roi_h;
   ev.event_type = type;
   ev.metric = r.metric;
   ev.value_canon = (r.metric == "mean") ? st.mean_raw : st.max_raw; // full-frame proxy for the payload
-  ev.thr_hi = r.thr_hi_canon;
-  ev.thr_lo = r.thr_lo_canon;
+  ev.thr_hi = r.thr.hi;
+  ev.thr_lo = r.thr.lo;
   ev.max_raw = st.max_raw;
   ev.min_raw = st.min_raw;
   ev.mean_raw = st.mean_raw;
@@ -267,12 +267,12 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       v["metric"] = r->metric.c_str();
       JsonObject roi = v["roi"].to<JsonObject>();
       roi["x"] = r->roi_x; roi["y"] = r->roi_y; roi["w"] = r->roi_w; roi["h"] = r->roi_h;
-      v["threshold_hi"] = r->thr_hi_canon;
-      v["threshold_lo"] = r->thr_lo_canon;
-      v["dwell_ms"] = r->dwell_ms;
-      v["cooldown_ms"] = r->cooldown_ms;
-      v["fire_on_resolve"] = r->fire_on_resolve;
-      v["state"] = (r->state == Rule::State::ALARM) ? "alarm" : "normal";
+      v["threshold_hi"] = r->thr.hi;
+      v["threshold_lo"] = r->thr.lo;
+      v["dwell_ms"] = r->thr.dwell_ms;
+      v["cooldown_ms"] = r->thr.cooldown_ms;
+      v["fire_on_resolve"] = r->thr.fire_on_resolve;
+      v["state"] = (r->rt.state == Rule::State::ALARM) ? "alarm" : "normal";
       JsonObject wh = v["webhook"].to<JsonObject>();
       wh["url"] = r->webhook.url.c_str();
       wh["method"] = r->webhook.method.c_str();
@@ -300,12 +300,12 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       v["metric"] = r.metric.c_str();
       JsonObject roi = v["roi"].to<JsonObject>();
       roi["x"] = r.roi_x; roi["y"] = r.roi_y; roi["w"] = r.roi_w; roi["h"] = r.roi_h;
-      v["threshold_hi"] = r.thr_hi_canon;
-      v["threshold_lo"] = r.thr_lo_canon;
-      v["dwell_ms"] = r.dwell_ms;
-      v["cooldown_ms"] = r.cooldown_ms;
-      v["fire_on_resolve"] = r.fire_on_resolve;
-      v["state"] = (r.state == Rule::State::ALARM) ? "alarm" : "normal";
+      v["threshold_hi"] = r.thr.hi;
+      v["threshold_lo"] = r.thr.lo;
+      v["dwell_ms"] = r.thr.dwell_ms;
+      v["cooldown_ms"] = r.thr.cooldown_ms;
+      v["fire_on_resolve"] = r.thr.fire_on_resolve;
+      v["state"] = (r.rt.state == Rule::State::ALARM) ? "alarm" : "normal";
       JsonObject wh = v["webhook"].to<JsonObject>();
       wh["url"] = r.webhook.url.c_str();
       wh["method"] = r.webhook.method.c_str();
@@ -347,8 +347,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     nr.id = r->id; // id is immutable
     if (!ruleFromJson(doc.as<JsonObject>(), nr)) { req->send(422, "application/json", "{\"error\":\"invalid rule\"}"); return; }
     *r = nr;
-    r->state = Rule::State::NORMAL; // config change: restart the state machine cleanly
-    r->since_hi_ms = 0;
+    r->rt = fw::RuleRuntime{}; // config change: restart the state machine cleanly
     if (rules_->save()) req->send(200, "application/json", "{\"ok\":true}");
     else req->send(500, "application/json", "{\"error\":\"nvs save failed\"}");
   }, nullptr, onBody);

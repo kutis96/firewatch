@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "web/server.h"
 #include "fw_log.h"
+#include "build_info.h" // generated: git provenance (scripts/build_info.py)
 
 #include <ESPAsyncWebServer.h> // approved dependency (ESP32Async fork, v3 API)
 #include <ArduinoJson.h>       // approved dependency
@@ -193,6 +194,11 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     if (!guard(req)) { req->send(401); return; }
     JsonDocument doc;
     doc["fw_version"] = FW_VERSION;
+    JsonObject build = doc["build"].to<JsonObject>();
+    build["commit"] = FW_BUILD_COMMIT;
+    build["branch"] = FW_BUILD_BRANCH;
+    build["tag"] = FW_BUILD_TAG;
+    build["time"] = FW_BUILD_TIME;
     doc["uptime_ms"] = millis();
     doc["free_heap"] = ESP.getFreeHeap();
     JsonObject net = doc["net"].to<JsonObject>();

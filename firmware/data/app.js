@@ -452,6 +452,9 @@ $("rf-test").onclick = async () => {
 // ---------- config (DESIGN.md §8) ----------
 async function loadConfig() {
   const c = await api("GET", "/api/config");
+  // Tab title carries the device name: multiple FireWatch instances in
+  // different tabs stay distinguishable.
+  document.title = `FireWatch — ${c.system.hostname}`;
   $("cf-host").value = c.system.hostname;
   $("cf-fps").value = c.system.fps_target;
   $("cf-chk").value = c.system.check_interval_ms;
@@ -538,6 +541,8 @@ async function refreshNet() {
     const s = await api("GET", "/api/status");
     const st = (s.net && s.net.state) || "?";
     $("netstate").textContent = `State: ${st}${s.net.last_error ? " · last error: " + s.net.last_error : ""}`;
+    const b = s.build || {};
+    $("fwinfo").textContent = `Firmware v${s.fw_version} · ${b.commit || "?"}${b.tag ? " · tag " + b.tag : ""}${b.branch ? " · branch " + b.branch : ""} · built ${b.time || "?"}`;
     if (st !== "sta_ok") showTab("config"); // setup flow: surface the config page first
   } catch (_) {}
 }

@@ -15,6 +15,7 @@
 #include "camera/backend_i.h"
 #include "config/config_store.h"
 #include "fw_log.h"
+#include "build_info.h" // generated: git provenance (scripts/build_info.py)
 #include "core/framehub.h"
 #include "core/history.h"
 #include "core/rules.h"
@@ -96,8 +97,9 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  FW_LOG(FW_L_INFO, "boot", "FireWatch v%s build %s %s starting (ESP32-WROOM-32, log level %d)",
-         FW_VERSION, __DATE__, __TIME__, FW_LOG_LEVEL);
+  FW_LOG(FW_L_INFO, "boot", "FireWatch v%s starting — build %s%s%s branch '%s' built %s (ESP32-WROOM-32, log level %d)",
+         FW_VERSION, FW_BUILD_TAG, FW_BUILD_TAG[0] ? " @ " : "", FW_BUILD_COMMIT,
+         FW_BUILD_BRANCH, FW_BUILD_TIME, FW_LOG_LEVEL);
 
   const auto& sys0 = g_cfg.system();
   FW_LOG(FW_L_INFO, "boot", "pins: CLK=%d MISO=%d MOSI=%d CS=%d READY=%d RST=%d SDA=%d SCL=%d BTN=%d LED=%d",

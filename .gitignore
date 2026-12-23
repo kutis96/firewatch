@@ -3,6 +3,9 @@
 *.log
 pio_out.txt
 
+# generated build provenance header (scripts/build_info.py)
+firmware/src/build_info.h
+
 # Editor / OS
 .vscode/
 .idea/

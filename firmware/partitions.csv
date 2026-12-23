@@ -1,9 +1,14 @@
 # FireWatch partition table — 4 MB flash (ESP32-WROOM-32 dev boards)
-# Single factory app + LittleFS storage for the web UI. OTA is roadmap
-# (otadata is kept so adding it later needs no repartitioning).
+# A/B OTA: two app slots selected via otadata; rollback is app-level
+# (main.cpp otaBootGuard) because Arduino builds lack IDF's bootloader
+# rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE).
 # App partitions must be 64 KB aligned (0x10000) on ESP32.
+#
+# NOTE: when re-flashing via esptool after an OTA, erase the otadata region
+# (0xE000, 0x2000) as well, or the bootloader keeps booting the OTA slot.
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x5000,
 otadata,  data, ota,     0xE000,   0x2000,
-factory,  app,  factory, 0x10000,  0x1B0000,
-spiffs,   data, spiffs,  0x1C0000, 0x240000,
+ota_0,    app,  ota_0,   0x10000,  0x1B0000,
+ota_1,    app,  ota_1,   0x1C0000, 0x1B0000,
+spiffs,   data, spiffs,  0x370000, 0x90000,

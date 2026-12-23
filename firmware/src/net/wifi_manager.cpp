@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "net/wifi_manager.h"
 #include "fw_log.h"
+#include "net/captive_dns.h"
 
 #include <ESPmDNS.h>
 #include <Network.h> // Network.macAddress() -> esp_base_mac_addr_get (stable, never all-zero)
@@ -10,6 +11,8 @@
 #include <time.h>
 
 namespace {
+CaptiveDns g_dns; // AP-mode-only captive portal DNS (roadmap M4)
+
 String macSuffix() {
   // WiFi.macAddress() returns all zeroes before any connection exists (known
   // core bug); the Network manager reads the eFuse base MAC directly.
@@ -144,6 +147,7 @@ void WifiManager::netctlTask(void* arg) {
              self->cfg_->wifi().ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI());
       self->state_ = NetState::STA_OK;
       self->last_error_ = "";
+      g_dns.stop(); // the user's router is the DNS server now
       startMdns(self->cfg_->system().hostname);
       startSntp();
       attempt = 0;
@@ -185,6 +189,7 @@ void WifiManager::enterAp() {
   state_ = NetState::AP_MODE;
   last_error_ = "";
   startMdns(cfg_->system().hostname);
+  g_dns.begin(); // answer every query with the gateway IP -> phones pop the setup page
   FW_LOG(FW_L_INFO, "wifi", "AP mode: '%s' (gateway %s)", ssid.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
@@ -257,6 +262,7 @@ void WifiManager::applySync(const String& ssid, const String& pass) {
     last_error_ = "";
     startMdns(cfg_->system().hostname);
     startSntp();
+    g_dns.stop(); // no captive portal in STA mode
   } else {
     WiFi.disconnect(false, false);
     last_error_ = "new credentials failed - reverted";

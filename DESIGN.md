@@ -398,6 +398,7 @@ own `performance.now()` for user-facing time; the two bases never mix.
 | `/api/config` | GET/PUT | fps, check cadence, emissivity/offset, sensor `filters` block (applied live), hostname, token, WiFi |
 | `/api/cameras` | GET | active backend caps (drives UI canvas sizing) |
 | `/api/events` | GET | webhook event log ring buffer |
+| `/api/ota` | POST | A/B firmware upload: POST the raw `firmware.bin`; the device writes the idle slot, verifies, flips the boot target and reboots (§10 M3) |
 | `/` | GET | UI (LittleFS) |
 
 All `/api/*` and WS require `Authorization: Bearer <token>` when a token is
@@ -573,9 +574,12 @@ converge on NVS:
 
 1. **First boot / no credentials → AP mode.** The device opens an open
    SoftAP `firewatch-<mac-suffix>` (2.4 GHz only — the classic ESP32 has no
-   5 GHz radio). Captive-portal detection probes (Android `/generate_204`,
-   Apple `/hotspot-detect.html`, MS `/connecttest.txt`) resolve to the setup
-   UI; the manual address is `http://192.168.4.1`, or `firewatch.local`
+   5 GHz radio). A minimal DNS responder (`net/captive_dns.cpp`, AP mode
+   only) answers **every** query on UDP/53 with the gateway IP, and the OS
+   connectivity probes (Android `/generate_204`, Apple `/hotspot-detect.html`,
+   MS `/connecttest.txt`) deliberately **fail** (redirect to `/`) so every OS
+   pops its captive-portal prompt — whatever URL it opens lands back on the
+   setup UI. The manual address is `http://192.168.4.1`, or `firewatch.local`
    via mDNS (advertised on both interfaces). The setup form collects SSID +
    password (free text, so hidden networks work) and attempts association
    with a timeout, reporting success/failure live before the device reboots
@@ -680,12 +684,16 @@ each one is independently shippable.
   frame counter, so `test/test_dummy_backend` doubles as the executable
   contract test for `ThermalBackend` — a future MLX90640 backend is validated
   by reusing that suite.
-- **M3 — OTA, A/B.** Two app slots + otadata (partition table already reserves
-  room); ESPAsyncWebServer update endpoint behind the bearer token; rollback on
-  boot failure via the otadata boot count.
-- **M4 — Captive portal.** AP-mode-only DNS (UDP 53, answer all A queries with
-  192.168.4.1) so phones/OSes pop the setup page without knowing the IP. The
-  probe handlers (`/generate_204` etc.) already exist in server.cpp.
+- **M3 — OTA, A/B. DONE (2026-12).** Two app slots + otadata
+  (`partitions.csv`: ota_0/ota_1, 0x1B0000 each); `POST /api/ota` writes the
+  idle slot behind the bearer token, verifies and flips the boot target;
+  app-level rollback (`main.cpp` otaBootGuard) after 3 unconfirmed boots,
+  verified on hardware with a crash-looping build. Re-flashing via USB after
+  an OTA needs an otadata erase (§12).
+- **M4 — Captive portal. DONE (2026-12).** AP-mode-only DNS responder
+  (`net/captive_dns.cpp` + pure `net/dns_packet.h`, host-tested) answers all
+  queries with 192.168.4.1; the connectivity probes deliberately fail so
+  phones/OSes pop the setup page without knowing the IP.
 - **M5 — HTTPS/wss — deferred** to a hardware revision with more headroom
   (~40–60 KB heap vs ~70 KB free on the current build; user decision 2026-12).
   Webhook HMAC signing is the better value-per-KB interim step.
@@ -745,3 +753,17 @@ rediscover them:
    travels as a query parameter (§4.5).
 8. **Strapping-pin discipline pays off**: keeping GPIO0/2/5/12/15, GPIO6–11
    and UART0 clear of camera signals (§2.3/§2.4) meant zero boot-mode surprises.
+9. **`Update.errorString()` returns `const char*`**, not `String` — no
+   `.c_str()` on it (compile error otherwise).
+10. **esptool v5 does not combine `erase_region` and `write_flash`** in one
+    invocation; run them as two commands. After any OTA, re-flashing via USB
+    must erase the otadata region (`0xE000`, `0x2000`) as well, or the
+    bootloader keeps booting the OTA slot and the fresh flash looks dead.
+11. **Host-side tests catch byte-level bugs before hardware does**: the DNS
+    response builder's capacity check was wrong (bounded by the query length
+    instead of the buffer capacity) — `test/test_dns_packet` pinned it in
+    seconds. Keep pure protocol logic in Arduino-free headers (§3.3 pattern).
+12. **OTA rollback is app-level, not bootloader-level**: Arduino builds ship
+    without `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, so `main.cpp` counts
+    unconfirmed boots in NVS and flips the boot partition after 3 (§10 M3).
+    Verified on hardware with a deliberately crash-looping build.

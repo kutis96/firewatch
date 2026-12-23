@@ -85,6 +85,21 @@ pio run -t uploadfs        # web UI assets → LittleFS
 > `data/` changes — use `pio run -t buildfs` / `-t uploadfs` (or wipe `.pio`
 > and rebuild). See [DESIGN.md §12](DESIGN.md).
 
+Firmware updates over the network (A/B slots — the device writes the idle
+slot, verifies it, flips the boot target and reboots; a crash-looping update
+rolls itself back after 3 boots):
+
+```bash
+curl -X POST -H "Content-Type: application/octet-stream" \
+     --data-binary @.pio/build/esp32dev/firmware.bin \
+     http://<device>/api/ota
+```
+
+> Gotcha: after an OTA, re-flashing over USB must erase the otadata region
+> (`esptool erase_region 0xE000 0x2000`) as well, or the bootloader keeps
+> booting the OTA slot and the fresh flash looks dead. See
+> [DESIGN.md §12](DESIGN.md).
+
 ```bash
 # unit tests (host-side, no hardware needed): rule engine state machine,
 # CRC-16/CCITT-FALSE, webhook template rendering, filter-register packing,
@@ -114,7 +129,11 @@ pio run -e esp32dev_dummy
   failing connectors than absolute temperature.
 - Webhook HMAC signing and multi-destination fan-out per rule.
 - Frame recording to SD (80×62 @ 25 fps ≈ 250 KB/s — feasible).
-- OTA updates, HTTPS-first deployment, CI (build + UI lint).
+- HTTPS-first deployment (deferred: heap headroom), CI (build + UI lint).
+
+Shipped since the v0.1.0 tag: A/B OTA updates with app-level rollback
+(`POST /api/ota`), captive-portal DNS for AP-mode setup, synthetic dummy
+camera backend (`esp32dev_dummy` env) and host-side unit tests.
 
 Full rationale and design notes: [DESIGN.md §10](DESIGN.md).
 

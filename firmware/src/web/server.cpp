@@ -6,6 +6,7 @@
 #include <ESPAsyncWebServer.h> // approved dependency (ESP32Async fork, v3 API)
 #include <ArduinoJson.h>       // approved dependency
 #include <LittleFS.h>          // arduino-esp32 core
+#include <Update.h>            // arduino-esp32 core: A/B OTA writes the idle slot
 #include <memory>              // shared_ptr for the WS broadcast buffer
 #include <new>                 // std::bad_alloc (broadcaster OOM guard)
 #include <vector>
@@ -109,12 +110,16 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
   static AsyncWebServer httpd(80);
   auto& server = httpd;
 
-  // ---- captive portal probes (DESIGN.md §8.1) ----
-  server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest* req) { req->send(204); });
+  // ---- captive portal probes (DESIGN.md §8.1, roadmap M4) ----
+  // These deliberately FAIL the OS connectivity check: answering the probes
+  // "successfully" (e.g. a real 204) would make the OS consider the network
+  // validated and never pop the portal prompt. A redirect makes every OS
+  // (Android/iOS/Windows) treat the network as captive and open a browser —
+  // and the AP-mode DNS responder (net/captive_dns.cpp) points whatever URL
+  // it opens back at us, landing on the setup page.
+  server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest* req) { req->redirect("/"); });
   server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest* req) { req->redirect("/"); });
-  server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest* req) {
-    req->send(200, "text/plain", "OK");
-  });
+  server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest* req) { req->redirect("/"); });
 
   // ---- static UI from LittleFS (data/) ----
   const bool fs_ok = LittleFS.begin(true);
@@ -494,6 +499,47 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     String out;
     serializeJson(doc, out);
     req->send(200, "application/json", out);
+  });
+
+  // ---- /api/ota (roadmap M3): A/B firmware upload ----
+  // POST the raw firmware.bin (Content-Type: application/octet-stream).
+  // With the A/B partition table in play, Update.begin(U_FLASH) writes the
+  // slot that is NOT currently booting (otadata picks it); Update.end(true)
+  // verifies the image and flips the boot target. Rollback after a bad flash
+  // is app-level: main.cpp otaBootGuard(). Same bearer-token guard as the
+  // rest of the API — set a token before trusting an untrusted LAN.
+  server.on(AsyncURIMatcher::exact("/api/ota"), HTTP_POST,
+            [this, guard](AsyncWebServerRequest* req) {
+    if (!guard(req)) { req->send(401); return; }
+    if (Update.end(true)) {
+      FW_LOG(FW_L_WARN, "ota", "firmware update committed - rebooting into the new slot");
+      req->send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+      delay(1500); // let the response flush before the reboot
+      esp_restart();
+    } else {
+      const String err = Update.errorString();
+      FW_LOG(FW_L_ERROR, "ota", "firmware update FAILED: %s", err.c_str());
+      req->send(500, "application/json", "{\"error\":\"update failed\"}");
+    }
+  },
+            nullptr,
+            [this, guard](AsyncWebServerRequest* req, uint8_t* data, size_t len,
+                          size_t index, size_t total) {
+    if (!guard(req)) {
+      if (index == 0) Update.abort();
+      return;
+    }
+    if (index == 0) {
+      FW_LOG(FW_L_INFO, "ota", "firmware upload starting: %u bytes", (unsigned)total);
+      if (!Update.begin(total ? total : UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+        FW_LOG(FW_L_ERROR, "ota", "Update.begin failed: %s", Update.errorString());
+        Update.abort();
+      }
+    }
+    if (len && !Update.write(data, len)) {
+      FW_LOG(FW_L_ERROR, "ota", "Update.write failed: %s", Update.errorString());
+      Update.abort();
+    }
   });
 
   // ---- /api/events (webhook log ring) ----

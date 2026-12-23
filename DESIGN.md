@@ -668,13 +668,18 @@ each one is independently shippable.
   rule state machine (hysteresis/dwell/cooldown), CRC-16/CCITT-FALSE (checked
   against the datasheet check value 0x29B1), webhook body-template rendering,
   filter control-byte packing, ROI clamping.
-- **M2 — Backend selection + dummy backend + envs.** Compile-time
-  `FW_BACKEND=mi48|dummy|mlx90640`; envs `esp32dev` (default),
+- **M2 — Backend selection + dummy backend + envs. DONE (2026-12).**
+  Compile-time selection in `camera/backend_factory.cpp`
+  (`FW_BACKEND_MI48` default | `FW_BACKEND_DUMMY`); envs `esp32dev` (default),
   `esp32dev_dummy`, later `esp32dev_mlx90640`. The dummy backend is a purely
   synthetic *driver-level* implementation of the same interface as MI48
-  (gradient + moving Gaussian hotspot + noise, canonical K×10) — not a mock of
-  the SPI layer. Also compiled into the native tests as an executable contract
-  test for `ThermalBackend`.
+  (32×24 @ ~8.7 fps — deliberately unlike the 80×62 @ 25.5 MI48, so any
+  resolution/fps assumption in the pipeline shows up immediately): ambient
+  gradient + drifting Gaussian hotspot + cool blob + deterministic LCG noise,
+  canonical K×10. Scene synthesis (`fw::dummyScene`) is a pure function of the
+  frame counter, so `test/test_dummy_backend` doubles as the executable
+  contract test for `ThermalBackend` — a future MLX90640 backend is validated
+  by reusing that suite.
 - **M3 — OTA, A/B.** Two app slots + otadata (partition table already reserves
   room); ESPAsyncWebServer update endpoint behind the bearer token; rollback on
   boot failure via the otadata boot count.

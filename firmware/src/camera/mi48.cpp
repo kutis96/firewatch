@@ -281,4 +281,4 @@ bool MI48::readFrame(uint16_t* out, uint32_t timeout_ms) {
   return ok;
 }
 
-ThermalBackend* createBackend() { return new MI48(); }
+// NOTE: createBackend() lives in backend_factory.cpp (compile-time selection).

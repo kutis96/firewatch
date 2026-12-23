@@ -87,10 +87,15 @@ pio run -t uploadfs        # web UI assets → LittleFS
 
 ```bash
 # unit tests (host-side, no hardware needed): rule engine state machine,
-# CRC-16/CCITT-FALSE, webhook template rendering, filter-register packing.
+# CRC-16/CCITT-FALSE, webhook template rendering, filter-register packing,
+# plus the ThermalBackend contract (exercised against the dummy backend).
 # Requires a host C/C++ compiler on PATH — see docs/native-test-setup.md
 # for the Windows options (MinGW-w64, or zero-install clang shims).
 pio test -e native
+
+# develop/debug the whole stack with no sensor attached: synthetic camera
+# backend (32×24 @ ~8.7 fps) selected at compile time
+pio run -e esp32dev_dummy
 ```
 
 ## Documentation

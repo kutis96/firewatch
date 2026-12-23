@@ -92,6 +92,19 @@ pio run -t uploadfs        # web UI assets → LittleFS
   analysis, API reference, bring-up findings.
 - `docs/pinout-review.md` — GPIO/strapping pin selection worksheet.
 
+## Roadmap (v1.1+)
+
+- **More sensor backends**: MLX90640/MLX90642 (32×24 / 32×32 LWIR) — the
+  backend interface already accommodates polled-style sensors; nothing else
+  in the stack changes.
+- Rate-of-rise (°C/s) metric — often the stronger early-warning signal for
+  failing connectors than absolute temperature.
+- Webhook HMAC signing and multi-destination fan-out per rule.
+- Frame recording to SD (80×62 @ 25 fps ≈ 250 KB/s — feasible).
+- OTA updates, HTTPS-first deployment, CI (build + UI lint).
+
+Full rationale and design notes: [DESIGN.md §10](DESIGN.md).
+
 ## Attribution
 
 This project was implemented by an AI agent running on the LM Studio Bionic

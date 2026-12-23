@@ -88,8 +88,8 @@ pio run -t uploadfs        # web UI assets → LittleFS
 ```bash
 # unit tests (host-side, no hardware needed): rule engine state machine,
 # CRC-16/CCITT-FALSE, webhook template rendering, filter-register packing.
-# Requires a host C/C++ compiler on PATH (MinGW-w64 or clang on Windows;
-# preinstalled on Linux CI runners).
+# Requires a host C/C++ compiler on PATH — see docs/native-test-setup.md
+# for the Windows options (MinGW-w64, or zero-install clang shims).
 pio test -e native
 ```
 

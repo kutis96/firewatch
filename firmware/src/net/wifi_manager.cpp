@@ -220,8 +220,9 @@ void WifiManager::applySync(const String& ssid, const String& pass) {
     FW_LOG(FW_L_ERROR, "wifi", "APPLY REJECTED: ssid length %u (must be 1..32)", (unsigned)ssid.length());
     return;
   }
-  FW_LOG(FW_L_INFO, "wifi", "APPLY begin: ssid='%s' pass_len=%u pass='%s'",
-         ssid.c_str(), (unsigned)pass.length(), pass.c_str());
+  // Never log the password value - length only.
+  FW_LOG(FW_L_INFO, "wifi", "APPLY begin: ssid='%s' pass_len=%u",
+         ssid.c_str(), (unsigned)pass.length());
   {
     const auto& cur = cfg_->wifi();
     FW_LOG(FW_L_INFO, "wifi", "APPLY: currently stored ssid='%s' pass_len=%u ap_mode=%d", cur.ssid, (unsigned)strlen(cur.pass), (int)cur.ap_mode);

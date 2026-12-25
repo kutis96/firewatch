@@ -192,9 +192,8 @@ void ConfigStore::load() {
   FW_LOG(FW_L_INFO, "cfg", "NVS wifi.ssid='%s'", wifi_.ssid); // dev: NVS content visibility
   wifi_.pass[0] = '\0';
   w.getString("pass", wifi_.pass, sizeof(wifi_.pass));
-  // Dev-phase dump (bring-up): lets us compare the stored credential against
-  // what was typed in the UI. Remove before shipping if that matters.
-  FW_LOG(FW_L_INFO, "cfg", "NVS wifi.pass len=%u value='%s'", (unsigned)strlen(wifi_.pass), wifi_.pass);
+  // Never log the password value itself - length only (0 = open network).
+  FW_LOG(FW_L_INFO, "cfg", "NVS wifi.pass len=%u", (unsigned)strlen(wifi_.pass));
   wifi_.ap_mode = w.getBool("apmode", false);
   w.end();
 }

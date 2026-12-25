@@ -34,13 +34,25 @@ const PALETTES = {
 };
 
 // ---------- REST helper (token for auth-enabled deployments) ----------
+// When the device requires a bearer token, the first 401 prompts for it once;
+// the token is remembered in localStorage (per origin) and reused, including
+// for the WS connection (?token= fallback).
 function apiToken() { return localStorage.getItem("fw_token") || ""; }
 async function api(method, path, body) {
-  const opt = { method, headers: {} };
-  if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
-  const t = apiToken();
-  if (t) opt.headers["Authorization"] = "Bearer " + t;
-  const r = await fetch(path, opt);
+  const send = (token) => {
+    const headers = {};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  };
+  let r = await send(apiToken());
+  if (r.status === 401) {
+    const t = window.prompt("This device requires a bearer token:");
+    if (!t) throw new Error("HTTP 401 - authorization required");
+    localStorage.setItem("fw_token", t);
+    r = await send(t);
+    if (r.status === 401) { localStorage.removeItem("fw_token"); throw new Error("HTTP 401 - token rejected"); }
+  }
   let data = null;
   try { data = await r.json(); } catch (_) {}
   if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));

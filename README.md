@@ -56,7 +56,10 @@ boot-safety analysis.
 
 WiFi credentials are never hardcoded, and the device never changes network
 mode on its own. First boot opens an open access point `firewatch-xxxx` —
-the setup page pops up on your phone (or browse `http://192.168.4.1`).
+some OSes pop the setup page automatically (Android/iOS captive-portal
+prompts are OS- and version-specific; recent Android may just say "no
+internet"), so the reliable path is to browse `http://192.168.4.1` or
+`firewatch.local`.
 After a router change, hold the GPIO13 button for 3 s to re-provision
 (10 s = full factory reset).
 

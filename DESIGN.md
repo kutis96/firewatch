@@ -577,10 +577,13 @@ converge on NVS:
    5 GHz radio). A minimal DNS responder (`net/captive_dns.cpp`, AP mode
    only) answers **every** query on UDP/53 with the gateway IP, and the OS
    connectivity probes (Android `/generate_204`, Apple `/hotspot-detect.html`,
-   MS `/connecttest.txt`) deliberately **fail** (redirect to `/`) so every OS
-   pops its captive-portal prompt — whatever URL it opens lands back on the
-   setup UI. The manual address is `http://192.168.4.1`, or `firewatch.local`
-   via mDNS (advertised on both interfaces). The setup form collects SSID +
+   MS `/connecttest.txt`) deliberately **fail** (redirect to `/`) so the
+   network reads as *captive* rather than *validated*. Whether the OS actually
+   pops a prompt is client-side policy and varies by OS version/OEM — recent
+   Android often probes over HTTPS, where a TLS failure to us merely reads as
+   "connected, no internet" with no prompt — so the manual path is the
+   guaranteed fallback: `http://192.168.4.1`, or `firewatch.local` via mDNS
+   (advertised on both interfaces). The setup form collects SSID +
    password (free text, so hidden networks work) and attempts association
    with a timeout, reporting success/failure live before the device reboots
    into STA mode.

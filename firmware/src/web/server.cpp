@@ -403,6 +403,7 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     fl["median_kernel"] = s.filters.median_kernel;
     JsonObject wf = doc["wifi"].to<JsonObject>();
     wf["ssid"] = cfg_->wifi().ssid;
+    wf["pass_set"] = cfg_->wifi().pass[0] != '\0'; // lets the UI render open-network state
     wf["ap_mode"] = cfg_->wifi().ap_mode;
     String out;
     serializeJson(doc, out);
@@ -461,17 +462,22 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     const JsonVariant wfj = doc["wifi"];
     if (wfj && wfj.is<JsonObject>()) {
       const String ssid = wfj["ssid"] | "";
+      const bool open_net = wfj["open"] | false;
       String pass = wfj["pass"] | "";
-      // "empty = keep current" (UI label + §8.1): an empty password with the
-      // SSID that is ALREADY stored means "reuse the stored credential", not
-      // "connect to an open network". Only a different (or new) SSID with an
-      // empty password is treated as an open network. Edge case: deliberately
-      // joining an OPEN network that shares the stored SSID needs a factory
-      // reset first - acceptable.
-      if (pass.length() == 0 && ssid.length() && ssid == cfg_->wifi().ssid) {
+      // Three-way password semantics (DESIGN.md §8.1):
+      //   open:true      -> open network, no password (explicit, always wins)
+      //   pass non-empty -> use the given password and store it
+      //   pass empty     -> keep the stored credential when the SSID matches
+      //                      it; otherwise treat the network as open.
+      if (open_net) {
+        pass = "";
+        FW_LOG(FW_L_INFO, "web", "wifi apply: open network requested (explicit flag)");
+      } else if (pass.length() == 0 && ssid.length() && ssid == cfg_->wifi().ssid) {
         pass = cfg_->wifi().pass;
         FW_LOG(FW_L_INFO, "web", "wifi apply: empty pass + ssid matches stored -> keeping stored pass (len %u)",
                (unsigned)pass.length());
+      } else if (pass.length() == 0 && ssid.length() && ssid != cfg_->wifi().ssid) {
+        FW_LOG(FW_L_WARN, "web", "wifi apply: empty pass for NEW ssid -> treating as open network");
       }
       if (ssid.length()) {
         FW_LOG(FW_L_INFO, "web", "PUT /api/config: wifi apply requested ssid='%s' pass_set=%d",

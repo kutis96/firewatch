@@ -470,6 +470,10 @@ async function loadConfig() {
   $("cf-ravgn").value = fl.rollavg_frames != null ? fl.rollavg_frames : 4;
   $("cf-med").value = fl.median_enable ? (fl.median_kernel ? "5" : "3") : "off";
   $("wf-ssid").value = c.wifi.ssid || "";
+  // A stored SSID with no stored password means the saved network IS open:
+  // surface that as the checkbox state so Apply is a no-op away from it.
+  $("wf-open").checked = !!c.wifi.ssid && !c.wifi.pass_set;
+  $("wf-pass").disabled = $("wf-open").checked;
   const modeBtn = $("modebtn");
   modeBtn.textContent = c.wifi.ap_mode ? "Switch to STA (router) mode" : "Switch to AP (self-hosted) mode";
 }
@@ -494,12 +498,18 @@ $("sysform").addEventListener("submit", async (e) => {
   catch (err) { $("sysmsg").textContent = err.message; }
 });
 
+$("wf-open").addEventListener("change", () => {
+  $("wf-pass").disabled = $("wf-open").checked;
+});
+
 $("wifiform").addEventListener("submit", async (e) => {
   e.preventDefault();
   const ssid = $("wf-ssid").value.trim();
   if (!ssid) return alert("Enter an SSID");
+  const open = $("wf-open").checked;
+  const pass = open ? "" : $("wf-pass").value;
   try {
-    await api("PUT", "/api/config", { wifi: { ssid, pass: $("wf-pass").value } });
+    await api("PUT", "/api/config", { wifi: { ssid, pass, open } });
     $("wifimsg").textContent = "applying… (reverts automatically on failure)";
     setTimeout(refreshNet, 12000);
   } catch (err) { $("wifimsg").textContent = err.message; }

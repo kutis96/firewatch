@@ -586,7 +586,12 @@ converge on NVS:
    (advertised on both interfaces). The setup form collects SSID +
    password (free text, so hidden networks work) and attempts association
    with a timeout, reporting success/failure live before the device reboots
-   into STA mode.
+   into STA mode. Password semantics are three-way and explicit: a typed
+   password is stored and used; an empty password with the already-stored
+   SSID means "keep the stored credential"; an explicit open-network flag
+   (UI checkbox → `"open": true` in the API) forces a passwordless join.
+   `GET /api/config` exposes `wifi.pass_set` so the UI can render the
+   stored-credential state.
 2. **Association failure in STA mode never changes mode.** The device keeps
    retrying with exponential backoff and blinks angry (§8.2) until
    explicitly re-provisioned. Re-provisioning is a physical act:

@@ -163,7 +163,8 @@
     <p id="netstate" class="hint"></p>
     <form id="wifiform" class="grid">
       <label>WiFi SSID (2.4 GHz) <input id="wf-ssid" placeholder="MyRouter"></label>
-      <label>Password (empty = keep current / open net) <input type="password" id="wf-pass" placeholder="••••"></label>
+      <label>Password (empty = keep saved for this SSID) <input type="password" id="wf-pass" placeholder="••••"></label>
+      <label class="check"><input type="checkbox" id="wf-open"> Open network (no password)</label>
       <div class="actions">
         <button type="submit">Apply WiFi</button>
         <button type="button" id="modebtn">Switch network mode</button>

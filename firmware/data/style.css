@@ -9,6 +9,11 @@ nav#tabs button, .actions button, ul.rulelist button, li.rule button { backgroun
 nav#tabs button.active { background: var(--acc); color: #1a1205; border-color: var(--acc); font-weight: 600; }
 button:hover { filter: brightness(1.15); }
 
+/* Global alarm banner: visible on EVERY page (lives in the sticky header).
+   Pulse period matches the device's LED alarm doublet (1.6 s). */
+#alarmbanner { background:#b3261e; color:#fff; font-weight:700; padding:7px 14px; border-radius:8px; cursor:pointer; white-space:nowrap; animation:alarm-pulse 1.6s ease-in-out infinite; }
+@keyframes alarm-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+
 main { padding: 16px; max-width: 1100px; margin: 0 auto; }
 .tab { display: none; } .tab.active { display: block; }
 h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .8px; color: var(--dim); margin: 22px 0 10px; }

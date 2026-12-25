@@ -636,6 +636,11 @@ patterns are generated non-blocking from `esp_timer`:
 | Slow 0.5 Hz blink (1 s on/off) | AP mode: self-hosted network (first-boot setup, or portable operation) |
 | Alarm doublet (two 100 ms flashes every 1.6 s) | One or more rules in ALARM state — outranks every network pattern, so a fire warning is never hidden behind a "working normally" LED |
 
+The web UI mirrors the same semantics: a global alarm banner lives in the
+sticky header (visible on every page) and pulses on the same 1.6 s cadence;
+it is driven by the per-rule live `state` field from `GET /api/rules`
+(polled every 3 s), and clicking it jumps to the events log.
+
 GPIO2 is a strapping pin, but is safe for post-boot LED use: strapping is
 latched only at reset — when the pin is Hi-Z with the board's own pulls —
 and GPIO2 accepts "any value" for SPI boot (§2.3). If a board's LED hangs

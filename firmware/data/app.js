@@ -38,6 +38,8 @@ const PALETTES = {
 // the token is remembered in localStorage (per origin) and reused, including
 // for the WS connection (?token= fallback).
 function apiToken() { return localStorage.getItem("fw_token") || ""; }
+let lastPromptAt = 0; // rate-limit the 401 prompt: background pollers must
+                      // not spam window.prompt every few seconds
 async function api(method, path, body) {
   const send = (token) => {
     const headers = {};
@@ -47,6 +49,9 @@ async function api(method, path, body) {
   };
   let r = await send(apiToken());
   if (r.status === 401) {
+    const now = Date.now();
+    if (now - lastPromptAt < 15000) throw new Error("HTTP 401 - authorization required");
+    lastPromptAt = now;
     const t = window.prompt("This device requires a bearer token:");
     if (!t) throw new Error("HTTP 401 - authorization required");
     localStorage.setItem("fw_token", t);
@@ -379,6 +384,7 @@ let editingId = null;
 async function loadRules() {
   const rules = await api("GET", "/api/rules");
   rulesCache = rules; // keep the live-view ROI overlays in sync
+  updateAlarmBanner();
   const ul = $("rulelist");
   ul.innerHTML = "";
   for (const r of rules) {
@@ -552,10 +558,23 @@ async function refreshEvents() {
 $("ev-refresh").onclick = refreshEvents;
 
 // Rule state (NORMAL/ALARM) lives on the device; refresh just the overlay
-// cache on a slow tick — no DOM churn while the user edits the rules form.
+// cache on a tick — no DOM churn while the user edits the rules form. The
+// 3 s cadence keeps the global alarm banner near-live (mirrors the LED).
 async function refreshRuleStates() {
   try { rulesCache = await api("GET", "/api/rules"); } catch (_) {}
+  updateAlarmBanner();
 }
+
+// Global alarm banner (sticky header => visible on EVERY page): shown while
+// ANY rule is in ALARM, same semantics as the device's LED doublet. Clicking
+// it jumps to the events log.
+function updateAlarmBanner() {
+  const n = rulesCache.filter((r) => r.state === "alarm").length;
+  const b = $("alarmbanner");
+  b.classList.toggle("hidden", n === 0);
+  b.textContent = n > 1 ? `⚠ ALARM ×${n}` : "⚠ ALARM";
+}
+$("alarmbanner").onclick = () => showTab("events");
 
 // ---------- network badge / setup banner ----------
 async function refreshNet() {
@@ -574,5 +593,6 @@ $("rangemode").onchange = () => $("fixedrange").classList.toggle("hidden", $("ra
 (async function init() {
   await Promise.allSettled([loadRules(), loadConfig(), refreshEvents(), refreshNet()]);
   connectWs();
-  setInterval(() => { refreshNet(); refreshRuleStates(); }, 15000);
+  setInterval(refreshNet, 15000);
+  setInterval(refreshRuleStates, 3000); // alarm banner + ROI overlay freshness
 })();

@@ -141,9 +141,13 @@ pio run -e esp32dev_ota
 - Frame recording to SD (80×62 @ 25 fps ≈ 250 KB/s — feasible).
 - HTTPS-first deployment (deferred: heap headroom), CI (build + UI lint).
 
-Shipped since the v0.1.0 tag: A/B OTA updates with app-level rollback
-(`POST /api/ota`), captive-portal DNS for AP-mode setup, synthetic dummy
-camera backend (`esp32dev_dummy` env) and host-side unit tests.
+Shipped in **v0.2.0** (since v0.1.0): A/B OTA updates with app-level
+rollback (`POST /api/ota`, now a compile-time build option — `esp32dev_ota`
+env), captive-portal DNS for AP-mode setup, synthetic dummy camera backend
+(`esp32dev_dummy` env), host-side unit tests (`pio test -e native`, 39
+cases), explicit three-way WiFi password semantics, hardened credential
+handling (secrets never hit the serial log), status-LED alarm doublet and a
+global alarm banner in the web UI.
 
 Full rationale and design notes: [DESIGN.md §10](DESIGN.md).
 

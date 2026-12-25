@@ -45,6 +45,7 @@ ThermalBackend* g_cam = nullptr;
 // bad: flip the boot target to the other slot and reboot. Limitation (by
 // design): a firmware that crashes only AFTER setup() completes is confirmed
 // and never rolled back — that's a rules/webhook problem, not a boot problem.
+#if FW_ENABLE_OTA
 constexpr uint32_t kOtaBootTriesMax = 3;
 
 void otaBootGuardEnter() {
@@ -95,6 +96,11 @@ void otaBootGuardConfirm() {
   p.putUInt("tries", 0);
   p.end();
 }
+#else
+// OTA disabled in this build (fw.h FW_ENABLE_OTA): the guard is a no-op.
+static inline void otaBootGuardEnter() {}
+static inline void otaBootGuardConfirm() {}
+#endif
 
 void captureTask(void*) {
   static uint16_t px[MAX_PIXELS]; // ~10 KB, core-1 local by convention
@@ -158,9 +164,9 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  FW_LOG(FW_L_INFO, "boot", "FireWatch v%s starting — build %s%s%s branch '%s' built %s (ESP32-WROOM-32, log level %d)",
+  FW_LOG(FW_L_INFO, "boot", "FireWatch v%s starting — build %s%s%s branch '%s' built %s (ESP32-WROOM-32, log level %d, OTA %s)",
          FW_VERSION, FW_BUILD_TAG, FW_BUILD_TAG[0] ? " @ " : "", FW_BUILD_COMMIT,
-         FW_BUILD_BRANCH, FW_BUILD_TIME, FW_LOG_LEVEL);
+         FW_BUILD_BRANCH, FW_BUILD_TIME, FW_LOG_LEVEL, FW_ENABLE_OTA ? "on" : "off");
 
   otaBootGuardEnter(); // M3: may esp_restart() back to the other slot
 #ifdef FW_CRASHTEST

@@ -114,6 +114,11 @@ pio test -e native
 # develop/debug the whole stack with no sensor attached: synthetic camera
 # backend (32×24 @ ~8.7 fps) selected at compile time
 pio run -e esp32dev_dummy
+
+# OTA-enabled build: the only env that compiles in POST /api/ota and the
+# A/B boot guard — off by default, because on an untrusted LAN the OTA
+# endpoint is the largest attack surface (see DESIGN.md §10 M3)
+pio run -e esp32dev_ota
 ```
 
 ## Documentation

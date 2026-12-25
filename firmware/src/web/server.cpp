@@ -519,15 +519,18 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
   });
 
   // ---- /api/ota (roadmap M3): A/B firmware upload ----
-  // POST the raw firmware.bin (Content-Type: application/octet-stream).
-  // With the A/B partition table in play, Update.begin(U_FLASH) writes the
-  // slot that is NOT currently booting (otadata picks it); Update.end(true)
-  // verifies the image and flips the boot target. Rollback after a bad flash
-  // is app-level: main.cpp otaBootGuard(). Same bearer-token guard as the
-  // rest of the API — set a token before trusting an untrusted LAN.
+  // BUILD OPTION: compiled in only when FW_ENABLE_OTA=1 (platformio env
+  // esp32dev_ota); disabled builds answer 501. POST the raw firmware.bin
+  // (Content-Type: application/octet-stream). With the A/B partition table
+  // in play, Update.begin(U_FLASH) writes the slot that is NOT currently
+  // booting (otadata picks it); Update.end(true) verifies the image and
+  // flips the boot target. Rollback after a bad flash is app-level:
+  // main.cpp otaBootGuard(). Same bearer-token guard as the rest of the API
+  // — set a token before trusting an untrusted LAN.
   server.on(AsyncURIMatcher::exact("/api/ota"), HTTP_POST,
             [this, guard](AsyncWebServerRequest* req) {
     if (!guard(req)) { req->send(401); return; }
+#if FW_ENABLE_OTA
     if (Update.end(true)) {
       FW_LOG(FW_L_WARN, "ota", "firmware update committed - rebooting into the new slot");
       req->send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
@@ -538,10 +541,14 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       FW_LOG(FW_L_ERROR, "ota", "firmware update FAILED: %s", err.c_str());
       req->send(500, "application/json", "{\"error\":\"update failed\"}");
     }
+#else
+    req->send(501, "text/plain", "OTA not enabled in this build (FW_ENABLE_OTA=1)\r\n");
+#endif
   },
             nullptr,
             [this, guard](AsyncWebServerRequest* req, uint8_t* data, size_t len,
                           size_t index, size_t total) {
+#if FW_ENABLE_OTA
     if (!guard(req)) {
       if (index == 0) Update.abort();
       return;
@@ -557,6 +564,9 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
       FW_LOG(FW_L_ERROR, "ota", "Update.write failed: %s", Update.errorString());
       Update.abort();
     }
+#else
+    (void)data; (void)len; (void)index; (void)total; (void)req;
+#endif
   });
 
   // ---- /api/events (webhook log ring) ----

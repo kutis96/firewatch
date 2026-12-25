@@ -698,6 +698,11 @@ each one is independently shippable.
   app-level rollback (`main.cpp` otaBootGuard) after 3 unconfirmed boots,
   verified on hardware with a crash-looping build. Re-flashing via USB after
   an OTA needs an otadata erase (§12).
+  **Build option:** the OTA endpoint and boot guard compile in only with
+  `FW_ENABLE_OTA=1` (env `esp32dev_ota`); default envs exclude them (the
+  route answers 501). On an untrusted LAN the OTA endpoint is the largest
+  attack surface, so it is opt-in per build; the A/B partition layout is
+  kept in every env so images stay USB-interchangeable.
 - **M4 — Captive portal. DONE (2026-12).** AP-mode-only DNS responder
   (`net/captive_dns.cpp` + pure `net/dns_packet.h`, host-tested) answers all
   queries with 192.168.4.1; the connectivity probes deliberately fail so

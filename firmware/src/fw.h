@@ -5,6 +5,15 @@
 
 #include <Arduino.h>
 
+// ---- Build option: OTA support ----
+// The /api/ota endpoint and the app-level A/B boot guard are compiled in
+// only when FW_ENABLE_OTA=1 (see platformio.ini env esp32dev_ota). Default:
+// OFF — OTA is the largest attack surface on an untrusted LAN, so it is
+// opt-in per build.
+#ifndef FW_ENABLE_OTA
+#define FW_ENABLE_OTA 0
+#endif
+
 // ---- Camera module (Waveshare Thermal Camera Module, 44 deg) ----
 constexpr int PIN_CAM_CLK   = 18;  // SPI clock out
 constexpr int PIN_CAM_MISO  = 19;  // frame data in (camera drives)

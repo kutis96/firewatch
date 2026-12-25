@@ -6,6 +6,7 @@
 // against canonical frame values. The UI converts to/from display units.
 
 #include <Arduino.h>
+#include <atomic>
 #include <vector>
 
 #include <ArduinoJson.h>
@@ -64,6 +65,14 @@ public:
   Rule& at(size_t i) { return rules_[i]; }
   const Rule& at(size_t i) const { return rules_[i]; }
 
+  // Cross-task alarm indicator for the status LED (written by the rules
+  // task, read by the UI task): true when ANY rule is currently in ALARM.
+  // Relaxed atomic by design — the LED samples every 20 ms, so a one-tick
+  // lag is irrelevant, and it avoids locking a vector the web task may
+  // resize concurrently.
+  bool anyAlarm() const { return any_alarm_.load(std::memory_order_relaxed); }
+  void noteAlarmState(bool any) { any_alarm_.store(any, std::memory_order_relaxed); }
+
   // Evaluate one rule against the current frame (DESIGN.md §5.2 state
   // machine; the transition itself is the pure fw::ruleAdvance).
   static RuleEvent evaluate(Rule& r, const EvalContext& ctx);
@@ -71,6 +80,7 @@ public:
 private:
   bool loadFromNvs();
   std::vector<Rule> rules_;
+  std::atomic<bool> any_alarm_{false};
 };
 
 // Parse one rule from a JSON object (API-facing schema). Returns false on any

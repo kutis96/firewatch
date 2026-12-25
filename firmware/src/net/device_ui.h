@@ -7,9 +7,11 @@
 #include "config/config_store.h"
 #include "net/wifi_manager.h"
 
+class RulesStore; // core/rules.h — alarm state drives the LED pattern
+
 class DeviceUi {
 public:
-  void begin(ConfigStore& cfg, WifiManager& wifi); // starts the ui task
+  void begin(ConfigStore& cfg, WifiManager& wifi, RulesStore& rules); // starts the ui task
 
 private:
   static void uiTask(void* arg);

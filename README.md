@@ -66,7 +66,8 @@ After a router change, hold the GPIO13 button for 3 s to re-provision
 Status LED: **solid on** = connected and working; **angry 5 Hz blink** =
 WiFi connection error (retrying; re-provision with the button); **slow
 0.5 Hz blink** = self-hosted AP mode — which is also a first-class mode
-for portable, router-free streaming. See
+for portable, router-free streaming; **alarm doublet** (flash-flash every
+1.6 s) = a rule is in ALARM — it outranks every network pattern. See
 [DESIGN.md §8.1–8.2](DESIGN.md).
 
 ## Quickstart

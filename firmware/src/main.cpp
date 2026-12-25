@@ -127,10 +127,12 @@ void rulesTask(void*) {
     if (!g_hub.acquire(px, w, h, st)) continue; // no frame yet
 
     EvalContext ctx{px, w, h, millis(), g_hub.generation()};
+    bool any_alarm = false;
     for (size_t i = 0; i < g_rules.count(); i++) {
       Rule& r = g_rules.at(i);
       const Rule::State prev_state = r.rt.state; // evaluate() may transition it
       const auto ev = RulesStore::evaluate(r, ctx);
+      if (r.rt.state == Rule::State::ALARM) any_alarm = true; // feeds the LED pattern
       if (ev == RuleEvent::NONE) continue;
       FW_LOG(FW_L_WARN, "rule", "'%s' -> %s (max=%d.%u K, thr_hi=%d.%u K)",
              r.name.c_str(), (ev == RuleEvent::ALARM) ? "ALARM" : "NORMAL",
@@ -155,6 +157,7 @@ void rulesTask(void*) {
       he.wh = r.webhook;
       g_hooks.enqueue(he);
     }
+    g_rules.noteAlarmState(any_alarm); // status LED: alarm doublet while any rule is hot
     g_hist.push(st.max_raw, st.mean_raw); // one sample per evaluation tick
   }
 }
@@ -206,7 +209,7 @@ void setup() {
   }
 
   g_wifi.begin(g_cfg); // explicit mode selection per DESIGN.md §8.1
-  g_ui.begin(g_cfg, g_wifi); // LED + button task
+  g_ui.begin(g_cfg, g_wifi, g_rules); // LED + button task
   xTaskCreatePinnedToCore(rulesTask, "rules", 8192, nullptr, 2, nullptr, 0);
 
   g_web.begin(g_cfg, g_hub, g_hist, g_rules, g_hooks, g_cam, g_wifi);

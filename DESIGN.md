@@ -634,6 +634,7 @@ patterns are generated non-blocking from `esp_timer`:
 | Solid on | STA mode: associated, IP obtained, working normally |
 | Angry 5 Hz blink (100 ms on/off) | STA mode: connection error — association or IP failure; retrying with backoff until explicitly re-provisioned (3 s button hold) |
 | Slow 0.5 Hz blink (1 s on/off) | AP mode: self-hosted network (first-boot setup, or portable operation) |
+| Alarm doublet (two 100 ms flashes every 1.6 s) | One or more rules in ALARM state — outranks every network pattern, so a fire warning is never hidden behind a "working normally" LED |
 
 GPIO2 is a strapping pin, but is safe for post-boot LED use: strapping is
 latched only at reset — when the pin is Hi-Z with the board's own pulls —

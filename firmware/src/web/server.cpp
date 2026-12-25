@@ -461,7 +461,18 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     const JsonVariant wfj = doc["wifi"];
     if (wfj && wfj.is<JsonObject>()) {
       const String ssid = wfj["ssid"] | "";
-      const String pass = wfj["pass"] | ""; // empty = keep current / open network
+      String pass = wfj["pass"] | "";
+      // "empty = keep current" (UI label + §8.1): an empty password with the
+      // SSID that is ALREADY stored means "reuse the stored credential", not
+      // "connect to an open network". Only a different (or new) SSID with an
+      // empty password is treated as an open network. Edge case: deliberately
+      // joining an OPEN network that shares the stored SSID needs a factory
+      // reset first - acceptable.
+      if (pass.length() == 0 && ssid.length() && ssid == cfg_->wifi().ssid) {
+        pass = cfg_->wifi().pass;
+        FW_LOG(FW_L_INFO, "web", "wifi apply: empty pass + ssid matches stored -> keeping stored pass (len %u)",
+               (unsigned)pass.length());
+      }
       if (ssid.length()) {
         FW_LOG(FW_L_INFO, "web", "PUT /api/config: wifi apply requested ssid='%s' pass_set=%d",
                ssid.c_str(), (int)(pass.length() > 0));

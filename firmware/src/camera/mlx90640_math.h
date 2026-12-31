@@ -11,14 +11,16 @@
 //     reference for the calibration math; vendored under test/third_party/
 //     purely as a differential-testing oracle, never linked into firmware.
 //
-// Intentional deviation from the reference implementation:
-//   The reference compares `mode == calibrationModeEE` with encodings that can
-//   never be equal in the factory-default case (chess running / chess
-//   calibrated), which would wrongly apply the interleaved-mode correction to
-//   a normally configured device. We normalize both sides to booleans and
-//   apply the IL correction exactly when current pattern != calibration
-//   pattern, as datasheet §10.6/§11.1.3.1 describe. Verified against the
-//   reference in scenarios where their comparison behaves (test_mlx90640_math).
+// IL-correction gating matches the reference EXACTLY (do not "simplify"): we
+//   apply the interleaved-mode correction iff current pattern != calibration
+//   pattern, in all four running/calibration combinations.
+//   The reference's comparison `mode == calibrationModeEE` looks odd but is
+//   consistent: mode = (ctrl1 & 0x1000) >> 5 gives 128/0 for chess/il, and
+//   calibrationModeEE = ((ee[10] & 0x0800) >> 4) ^ 0x80 also gives 128 (chess-
+//   calibrated) / 0 (interleaved-calibrated) — so the two encodings DO match,
+//   and the correction is skipped exactly when patterns agree. (An earlier
+//   misreading of `>> 5` as yielding 32 led to a wrong "deviation" here; the
+//   differential tests pin down all four cases.)
 
 #include <cmath>
 #include <cstdint>
@@ -349,7 +351,9 @@ inline void calculateTo(const FrameRaw& f, const Params& p, float emissivity, fl
 
   const float gain = static_cast<float>(p.gainEe) / static_cast<float>(f.gainRam);
   const bool currentChess = ((f.ctrlReg1 >> 12) & 0x1) != 0; // control reg 1 bit 12
-  const bool applyIl = (currentChess != p.calibChess);       // see deviation note
+  // Apply the pattern-conversion correction only when running and calibrated
+  // patterns differ (see file header: reference semantics, all four cases).
+  const bool applyIl = (currentChess != p.calibChess);
 
   float irDataCP[2];
   irDataCP[0] = static_cast<float>(f.cpSp0) * gain -

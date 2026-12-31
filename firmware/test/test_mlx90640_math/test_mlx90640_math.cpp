@@ -213,9 +213,10 @@ void test_vdd_ta_example(void) {
 // --- differential tests against the Melexis reference -------------------------
 
 void test_diff_chess_chess_il_zeroed(void) {
-  // Factory-default scenario (chess running / chess calibrated). The reference
-  // applies the IL correction here due to its mode-comparison quirk, so zero
-  // the IL coefficients: both implementations then compute identical values.
+  // Factory-default scenario (chess running / chess calibrated) with the IL
+  // coefficients zeroed, so the correction term vanishes and both
+  // implementations trivially agree. The ACTIVE-coefficient case is covered by
+  // test_diff_chess_chess_il_active below.
   uint16_t ee[kPix + 64];
   fillTableEe(ee);
   ee[53] = 0x0000;
@@ -248,6 +249,26 @@ void test_diff_signed_pixel_codes(void) {
     const int v = -80 + (i % 200); // small signed values around zero -> 0xFFB0..0x0078
     pixels[i] = static_cast<uint16_t>(static_cast<int16_t>(v));
   }
+
+  float ours[kPix], theirs[kPix];
+  runBoth(ee, pixels, 0x1901 /*chess*/, ours, theirs);
+
+  for (int i = 0; i < kPix; ++i) {
+    TEST_ASSERT_DOUBLE_WITHIN(0.02, static_cast<double>(theirs[i]), static_cast<double>(ours[i]));
+  }
+}
+
+// Factory-default scenario with NON-ZERO IL coefficients (ee[53] = 0x0994).
+// Patterns agree (chess/chess), so the correction must NOT be applied — even
+// though the coefficients are present. This pins down that case explicitly:
+// test_diff_chess_chess_il_zeroed covers it only trivially (coefficients
+// zeroed). See mlx90640_math.h header for the reference-encoding analysis.
+void test_diff_chess_chess_il_active(void) {
+  uint16_t ee[kPix + 64];
+  fillTableEe(ee); // IL coefficients stay at their non-zero Table-12 values
+
+  uint16_t pixels[kPix];
+  for (int i = 0; i < kPix; ++i) pixels[i] = static_cast<uint16_t>(0x0261 + (i & 0xFF));
 
   float ours[kPix], theirs[kPix];
   runBoth(ee, pixels, 0x1901 /*chess*/, ours, theirs);
@@ -418,6 +439,7 @@ int main(int, char**) {
   RUN_TEST(test_extraction_example_pixel);
   RUN_TEST(test_vdd_ta_example);
   RUN_TEST(test_diff_chess_chess_il_zeroed);
+  RUN_TEST(test_diff_chess_chess_il_active);
   RUN_TEST(test_diff_signed_pixel_codes);
   RUN_TEST(test_anchor_datasheet_example);
   RUN_TEST(test_diff_il_il);

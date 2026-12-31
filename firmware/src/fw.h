@@ -44,5 +44,11 @@ constexpr uint16_t FW_MAGIC         = 0x4657; // "WF"
 constexpr uint16_t FW_PROTO_VERSION = 1;
 constexpr size_t   FW_ENVELOPE_SIZE = 24;
 
-// Max pixels a frame may carry (80x62 = 4960 today, headroom for larger sensors).
-constexpr uint32_t MAX_PIXELS = 5120;
+// Frame size is a COMPILE-TIME constant per build: exactly one sensor backend
+// is compiled in per env (platformio.ini), so every static frame buffer below
+// is sized to that sensor — an MLX90640 build carries ~3 KB of frame memory,
+// not the ~10 KB an 80x62 MI48 needs. No dynamic allocation involved.
+#ifndef FRAME_PIXELS
+#define FRAME_PIXELS 5120 // fallback for builds/tests that don't set it
+#endif
+constexpr uint32_t MAX_PIXELS = FRAME_PIXELS;

@@ -109,7 +109,7 @@ void captureTask(void*) {
     if (g_cam->readFrame(px, 250)) {
       g_hub.publish(px, caps.width, caps.height);
     } else {
-      FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "readFrame failed (D_READY timeout / sensor error); backing off");
+      FW_LOG_THROTTLED(5000, FW_L_WARN, "cam", "readFrame failed (frame-ready timeout / sensor error); backing off");
       delay(10); // back off briefly and retry.
                  // The capture task's recovery state machine is v1.1 (DESIGN.md §3.4).
     }
@@ -205,7 +205,7 @@ void setup() {
            g_cam->caps().width, g_cam->caps().height, g_cam->actualFps());
     xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 3, nullptr, 1);
   } else {
-    FW_LOG(FW_L_ERROR, "cam", "backend init FAILED - running without camera (check wiring: I2C addr 0x40, nRESET, power)");
+    FW_LOG(FW_L_ERROR, "cam", "backend init FAILED - running without camera (see [cam] logs above for the failing step)");
   }
 
   g_wifi.begin(g_cfg); // explicit mode selection per DESIGN.md §8.1

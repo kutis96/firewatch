@@ -186,9 +186,40 @@ inline bool extractParams(const uint16_t ee[kEeWords], Params& p) {
   // Per-pixel word layout (datasheet Table 10): bits [15:10] offset (signed
   // 6-bit), [9:4] sensitivity (signed 6-bit), [3:1] Kta (signed 3-bit),
   // bit 0 outlier flag. A whole word of zero marks a broken pixel.
-  float alphaTemp[kPixels];
-  float ktaTemp[kPixels];
-  float kvTemp[kPixels];
+  //
+  // The per-pixel values are pure functions of the EE dump + row/col tables,
+  // so they are computed twice instead of kept in three 768-float temporaries
+  // (~9.4 KB — too big for loopTask's boot stack, and a needless DRAM cost):
+  // pass 1 finds the maxima that choose the int8/uint16 rescale exponents,
+  // pass 2 writes the final fixed-point values (identical inputs -> identical
+  // results; no state is carried between passes).
+  auto pixelAlpha = [&](int i, int j) -> float {
+    const uint16_t w = ee[64 + i * kCols + j];
+    float a = static_cast<float>(signExtend((w >> 4) & 0x3F, 6));
+    a *= std::ldexp(1.0f, accRemScale);
+    a += static_cast<float>(alphaRef + (accRow[i] << accRowScale) + (accCol[j] << accColScale));
+    a /= std::ldexp(1.0f, alphaScaleBits);
+    // TGC pre-compensation: the reference subtracts tgc * mean(cpAlpha) here.
+    a -= p.tgc * (p.cpAlpha[0] + p.cpAlpha[1]) / 2.0f;
+    return kScaleAlpha / a;
+  };
+  auto pixelKta = [&](int i, int j) -> float {
+    const uint16_t w = ee[64 + i * kCols + j];
+    const int idx = i * kCols + j;
+    const int split = 2 * (i - (idx / 64) * 2) + (j % 2); // row/col parity quadrant
+    const float kt = static_cast<float>(signExtend((w >> 1) & 0x7, 3)) *
+                        std::ldexp(1.0f, field(ee[56], 0, 4)) +
+                    static_cast<float>(ktaRc[split]);
+    return kt / std::ldexp(1.0f, ktaScale1Bits); // int8-rescaled below
+  };
+  auto pixelKv = [&](int i, int j) -> float {
+    const int idx = i * kCols + j;
+    const int split = 2 * (i - (idx / 64) * 2) + (j % 2);
+    return static_cast<float>(kvT[split]) / std::ldexp(1.0f, kvScaleBits);
+  };
+
+  // Pass 1: per-pixel offsets (scale-independent) + maxima for rescaling.
+  float maxKta = 0.0f, maxKv = 0.0f, maxA = 0.0f;
   for (int i = 0; i < kRows; ++i) {
     for (int j = 0; j < kCols; ++j) {
       const int idx = i * kCols + j;
@@ -198,51 +229,42 @@ inline bool extractParams(const uint16_t ee[kEeWords], Params& p) {
       p.offset[idx] = static_cast<int16_t>(off + offsetRef +
                                            (occRow[i] << occRowScale) + (occCol[j] << occColScale));
 
-      float a = static_cast<float>(signExtend((w >> 4) & 0x3F, 6));
-      a *= std::ldexp(1.0f, accRemScale);
-      a += static_cast<float>(alphaRef + (accRow[i] << accRowScale) + (accCol[j] << accColScale));
-      a /= std::ldexp(1.0f, alphaScaleBits);
-      // TGC pre-compensation: the reference subtracts tgc * mean(cpAlpha) here.
-      a -= p.tgc * (p.cpAlpha[0] + p.cpAlpha[1]) / 2.0f;
-      alphaTemp[idx] = kScaleAlpha / a;
-
-      const int split = 2 * (i - (idx / 64) * 2) + (j % 2); // row/col parity quadrant
-      const float kt = static_cast<float>(signExtend((w >> 1) & 0x7, 3)) *
-                          std::ldexp(1.0f, field(ee[56], 0, 4)) +
-                      static_cast<float>(ktaRc[split]);
-      ktaTemp[idx] = kt / std::ldexp(1.0f, ktaScale1Bits); // int8-rescaled below
-      kvTemp[idx] = static_cast<float>(kvT[split]) / std::ldexp(1.0f, kvScaleBits);
+      const float a = pixelAlpha(i, j);
+      if (a > maxA) maxA = a;
+      const float kt = std::fabs(pixelKta(i, j));
+      if (kt > maxKta) maxKta = kt;
+      const float kv = std::fabs(pixelKv(i, j));
+      if (kv > maxKv) maxKv = kv;
     }
   }
 
-  float maxKta = std::fabs(ktaTemp[0]), maxKv = std::fabs(kvTemp[0]);
-  for (int i = 1; i < kPixels; ++i) {
-    if (std::fabs(ktaTemp[i]) > maxKta) maxKta = std::fabs(ktaTemp[i]);
-    if (std::fabs(kvTemp[i]) > maxKv) maxKv = std::fabs(kvTemp[i]);
-  }
   int ktaScale = 0;
   while (maxKta < 63.4f) { maxKta *= 2.0f; ++ktaScale; }
   int kvScale = 0;
   while (maxKv < 63.4f) { maxKv *= 2.0f; ++kvScale; }
-  for (int i = 0; i < kPixels; ++i) {
-    const float kt = ktaTemp[i] * std::ldexp(1.0f, ktaScale);
-    p.kta[i] = static_cast<int8_t>(kt < 0 ? kt - 0.5f : kt + 0.5f);
-    const float kv = kvTemp[i] * std::ldexp(1.0f, kvScale);
-    p.kv[i] = static_cast<int8_t>(kv < 0 ? kv - 0.5f : kv + 0.5f);
+
+  // Pass 2: write the fixed-point values with the chosen exponents.
+  for (int i = 0; i < kRows; ++i) {
+    for (int j = 0; j < kCols; ++j) {
+      const int idx = i * kCols + j;
+      const float kt = pixelKta(i, j) * std::ldexp(1.0f, ktaScale);
+      p.kta[idx] = static_cast<int8_t>(kt < 0 ? kt - 0.5f : kt + 0.5f);
+      const float kv = pixelKv(i, j) * std::ldexp(1.0f, kvScale);
+      p.kv[idx] = static_cast<int8_t>(kv < 0 ? kv - 0.5f : kv + 0.5f);
+    }
   }
   p.ktaScale = static_cast<uint8_t>(ktaScale);
   p.kvScale = static_cast<uint8_t>(kvScale);
 
   // Rescale the reciprocal-sensitivity array into uint16 range.
-  float maxA = alphaTemp[0];
-  for (int i = 1; i < kPixels; ++i) {
-    if (alphaTemp[i] > maxA) maxA = alphaTemp[i];
-  }
   int aScale = 0;
   while (maxA < 32767.4f) { maxA *= 2.0f; ++aScale; }
-  for (int i = 0; i < kPixels; ++i) {
-    const float v = alphaTemp[i] * std::ldexp(1.0f, aScale);
-    p.alpha[i] = static_cast<uint16_t>(v + 0.5f);
+  for (int i = 0; i < kRows; ++i) {
+    for (int j = 0; j < kCols; ++j) {
+      const int idx = i * kCols + j;
+      const float v = pixelAlpha(i, j) * std::ldexp(1.0f, aScale);
+      p.alpha[idx] = static_cast<uint16_t>(v + 0.5f);
+    }
   }
   p.alphaScale = static_cast<uint8_t>(aScale);
 
@@ -251,18 +273,27 @@ inline bool extractParams(const uint16_t ee[kEeWords], Params& p) {
   p.ilChessC[1] = static_cast<float>(signExtend((ee[53] >> 6) & 0x1F, 5)) / 2.0f;
   p.ilChessC[2] = static_cast<float>(signExtend((ee[53] >> 11) & 0x1F, 5)) / 8.0f;
 
-  // Defective pixels (datasheet §9 + Table 10 notes).
+  // Defective pixels (datasheet §9 + Table 10 notes). Count ALL of them
+  // (the lists only store the first five — overflow is a rejection condition).
   for (int i = 0; i < 5; ++i) { p.brokenPixels[i] = 0xFFFF; p.outlierPixels[i] = 0xFFFF; }
   int broken = 0, outlier = 0;
-  for (int i = 0; i < kPixels && broken < 5 && outlier < 5; ++i) {
-    if (ee[64 + i] == 0) p.brokenPixels[broken++] = static_cast<uint16_t>(i);
-    else if (ee[64 + i] & 0x1) p.outlierPixels[outlier++] = static_cast<uint16_t>(i);
+  for (int i = 0; i < kPixels; ++i) {
+    if (ee[64 + i] == 0) {
+      if (broken < 5) p.brokenPixels[broken] = static_cast<uint16_t>(i);
+      broken++;
+    } else if (ee[64 + i] & 0x1) {
+      if (outlier < 5) p.outlierPixels[outlier] = static_cast<uint16_t>(i);
+      outlier++;
+    }
   }
   p.brokenCount = broken;
   p.outlierCount = outlier;
 
-  // Sanity: the datasheet guarantees <= 4 deviating pixels, never adjacent.
-  return (broken + outlier) <= 4 && !adjacentBadPixels(p);
+  // Sanity (datasheet §9): Melexis GUARANTEES <= 4 deviating pixels, never
+  // adjacent — but a part with more is still electrically fine and DPC fills
+  // any non-adjacent dead pixel from its neighbours. We only refuse what we
+  // cannot represent (>5 per list) or correct reliably (adjacent pairs).
+  return broken <= 5 && outlier <= 5 && !adjacentBadPixels(p);
 }
 
 // --- per-frame math ----------------------------------------------------------
@@ -338,7 +369,13 @@ inline void calculateTo(const FrameRaw& f, const Params& p, float emissivity, fl
     const int pattern = currentChess ? chessPattern : ilPattern;
     if (pattern != sp) continue; // stale half of the frame: keep previous value
 
-    float irData = static_cast<float>(f.pixels[pixelNumber]) * gain;
+    // Pixel codes are two's-complement SIGNED 16-bit values — the reference
+    // MLX90640_CalculateTo casts to int16_t. A pixel at ambient temperature
+    // sits a few LSBs around zero, i.e. reads back as 0xFFxx/0x00xx; reading
+    // it unsigned maps ~80% of a normal scene to +65k codes (~+1200 C), which
+    // is exactly the garbage population observed on hardware (diag trace9).
+    const float rawSigned = static_cast<float>(static_cast<int16_t>(f.pixels[pixelNumber]));
+    float irData = rawSigned * gain;
 
     const float kta = static_cast<float>(p.kta[pixelNumber]) / ktaScale;
     const float kv = static_cast<float>(p.kv[pixelNumber]) / kvScale;

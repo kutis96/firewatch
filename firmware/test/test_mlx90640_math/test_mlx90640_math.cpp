@@ -231,6 +231,32 @@ void test_diff_chess_chess_il_zeroed(void) {
   }
 }
 
+// Regression: pixel words are two's-complement SIGNED (the reference casts to
+// int16_t). Pixels near ambient temperature sit a few LSBs around zero and so
+// read back with the high bit set (0xFFxx). Treating them as unsigned maps ~80%
+// of a normal scene to +65k codes (~+1200 C) — observed on hardware (diag
+// trace9: hi=300/384 per half, To up to 1219 C). The differential comparison
+// against the reference pins down signed semantics; all earlier diff tests used
+// codes < 0x8000 where both interpretations agree, which is how this slipped by.
+void test_diff_signed_pixel_codes(void) {
+  uint16_t ee[kPix + 64];
+  fillTableEe(ee);
+  ee[53] = 0x0000;
+
+  uint16_t pixels[kPix];
+  for (int i = 0; i < kPix; ++i) {
+    const int v = -80 + (i % 200); // small signed values around zero -> 0xFFB0..0x0078
+    pixels[i] = static_cast<uint16_t>(static_cast<int16_t>(v));
+  }
+
+  float ours[kPix], theirs[kPix];
+  runBoth(ee, pixels, 0x1901 /*chess*/, ours, theirs);
+
+  for (int i = 0; i < kPix; ++i) {
+    TEST_ASSERT_DOUBLE_WITHIN(0.02, static_cast<double>(theirs[i]), static_cast<double>(ours[i]));
+  }
+}
+
 void test_anchor_datasheet_example(void) {
   // Uniform pixel data (all words = the example's RAM[0x056F] value), so
   // pixel (12,16) sees exactly the datasheet §11.2 worked-example inputs.
@@ -366,10 +392,22 @@ void test_bad_pixel_detection_and_adjacency(void) {
   TEST_ASSERT_FALSE(fw::mlx::adjacentBadPixels(q));
 }
 
+// Five non-adjacent broken pixels fit the lists and are DPC-correctable:
+// accepted (this is exactly what one real GY-MCU90640 module reports).
+void test_extraction_accepts_five_broken(void) {
+  uint16_t ee[kPix + 64];
+  fillTableEe(ee);
+  for (int i = 0; i < 5; ++i) ee[64 + i * 100] = 0x0000;
+  Params p;
+  TEST_ASSERT_TRUE(fw::mlx::extractParams(ee, p));
+  TEST_ASSERT_EQUAL(5, p.brokenCount);
+}
+
+// Six broken pixels overflow the 5-slot list: rejected.
 void test_extraction_rejects_too_many_bad_pixels(void) {
   uint16_t ee[kPix + 64];
   fillTableEe(ee);
-  for (int i = 0; i < 5; ++i) ee[64 + i * 100] = 0x0000; // five broken pixels
+  for (int i = 0; i < 6; ++i) ee[64 + i * 100] = 0x0000;
   Params p;
   TEST_ASSERT_FALSE(fw::mlx::extractParams(ee, p));
 }
@@ -380,6 +418,7 @@ int main(int, char**) {
   RUN_TEST(test_extraction_example_pixel);
   RUN_TEST(test_vdd_ta_example);
   RUN_TEST(test_diff_chess_chess_il_zeroed);
+  RUN_TEST(test_diff_signed_pixel_codes);
   RUN_TEST(test_anchor_datasheet_example);
   RUN_TEST(test_diff_il_il);
   RUN_TEST(test_diff_il_running_chess_calibrated);
@@ -388,6 +427,7 @@ int main(int, char**) {
   RUN_TEST(test_dpc_gradient_reconstructs_ramp);
   RUN_TEST(test_dpc_gradient_falls_back_when_neighbour_bad);
   RUN_TEST(test_bad_pixel_detection_and_adjacency);
+  RUN_TEST(test_extraction_accepts_five_broken);
   RUN_TEST(test_extraction_rejects_too_many_bad_pixels);
   return UNITY_END();
 }

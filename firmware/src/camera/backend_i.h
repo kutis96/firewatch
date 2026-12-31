@@ -39,6 +39,11 @@ struct BackendCfg {
   float offset_corr_c = 0.0f; // whole-frame offset in deg C, applied if supported
   int header_mode = 0;        // MI48-specific: 0 auto / 1 force on / -1 force off (ignored by others)
   uint32_t spi_hz = 20000000; // SPI readout clock (MI48; ignored by polled backends)
+  uint32_t i2c_hz = 1000000;  // I2C control-bus clock for polled backends (MLX90640, FM+ to 1 MHz;
+                              // ignored by SPI backends). The bus MUST be fast enough that one full
+                              // readout (~15 ms at 1 MHz, ~38 ms at 400 kHz) fits inside the sensor's
+                              // subpage period — otherwise we read RAM while it is being overwritten
+                              // (torn frames: garbage Ta/Vdd and hot-pixel outliers).
   int ready_poll = 0;         // MI48: 0 = D_READY pin, 1 = poll STATUS.DATA_READY over I2C
   FilterCfg filters;           // sensor filtering; best-effort per backend
 };

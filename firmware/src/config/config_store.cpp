@@ -40,12 +40,16 @@ bool writeSystem(Preferences& p, const SystemConfig& c) {
   p.putInt("hdrmode", c.mi48_header_mode);
   p.putULong("spihz", c.mi48_spi_hz);
   p.putInt("rdypoll", c.mi48_ready_poll);
+  p.putInt("mlxpat", c.mlx_read_pattern);
+  p.putBool("mlxdpc", c.mlx_dpc_enabled);
+  p.putFloat("mlxtr", c.mlx_tr_offset_c);
   writeFilters(p, c.filters);
   return p.isKey("host") && p.isKey("ledgpio") && p.isKey("ledlow") &&
          p.isKey("authen") && p.isKey("tok") && p.isKey("fps") &&
          p.isKey("chkms") && p.isKey("chkn") && p.isKey("emis") &&
          p.isKey("offc") && p.isKey("hdrmode") && p.isKey("spihz") &&
-         p.isKey("rdypoll") && filtersKeysPresent(p);
+         p.isKey("rdypoll") && p.isKey("mlxpat") && p.isKey("mlxdpc") &&
+         p.isKey("mlxtr") && filtersKeysPresent(p);
 }
 
 bool writeWifi(Preferences& p, const WifiConfig& w) {
@@ -99,6 +103,9 @@ void ConfigStore::clamp(SystemConfig& c) {
   if (c.mi48_spi_hz < 100000) c.mi48_spi_hz = 100000;
   if (c.mi48_spi_hz > 40000000) c.mi48_spi_hz = 40000000;
   if (c.mi48_ready_poll != 0 && c.mi48_ready_poll != 1) c.mi48_ready_poll = 0;
+  if (c.mlx_read_pattern != -1 && c.mlx_read_pattern != 0 && c.mlx_read_pattern != 1)
+    c.mlx_read_pattern = -1;
+  if (!(c.mlx_tr_offset_c >= -50.0f && c.mlx_tr_offset_c <= 50.0f)) c.mlx_tr_offset_c = -8.0f;
   c.filters = clampFilters(c.filters);
 }
 
@@ -143,6 +150,9 @@ void ConfigStore::load() {
     if (!p.isKey("hdrmode")) p.putInt("hdrmode", d.mi48_header_mode);
     if (!p.isKey("spihz"))   p.putULong("spihz", d.mi48_spi_hz);
     if (!p.isKey("rdypoll")) p.putInt("rdypoll", d.mi48_ready_poll);
+    if (!p.isKey("mlxpat"))  p.putInt("mlxpat", d.mlx_read_pattern);
+    if (!p.isKey("mlxdpc"))  p.putBool("mlxdpc", d.mlx_dpc_enabled);
+    if (!p.isKey("mlxtr"))   p.putFloat("mlxtr", d.mlx_tr_offset_c);
     // Heal filter keys individually: only missing keys, never clobber stored ones.
     if (!p.isKey("ftemp")) p.putBool("ftemp", d.filters.temporal_enable);
     if (!p.isKey("tstr"))  p.putUShort("tstr", d.filters.temporal_strength);
@@ -169,6 +179,11 @@ void ConfigStore::load() {
   system_.mi48_header_mode   = p.getInt("hdrmode", 0);
   system_.mi48_spi_hz        = static_cast<uint32_t>(p.getULong("spihz", 20000000));
   system_.mi48_ready_poll    = p.getInt("rdypoll", 0);
+  system_.mlx_read_pattern   = p.getInt("mlxpat", -1);
+  system_.mlx_dpc_enabled    = p.getBool("mlxdpc", true);
+  system_.mlx_tr_offset_c    = p.getFloat("mlxtr", -8.0f);
+  FW_LOG(FW_L_INFO, "cfg", "NVS fw.mlx: pattern=%d dpc=%d tr_off=%.1f C",
+         system_.mlx_read_pattern, (int)system_.mlx_dpc_enabled, system_.mlx_tr_offset_c);
   system_.filters.temporal_enable   = p.getBool("ftemp", true);
   system_.filters.temporal_strength = p.getUShort("tstr", 50);
   system_.filters.rollavg_enable    = p.getBool("ravg", false);

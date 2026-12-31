@@ -31,7 +31,8 @@ via webhook before damage occurs.
 
 ### 1.2 Non-goals (v1)
 
-- MLX90640/MLX90642 backends (the interface accommodates them; v1.1).
+- MLX90642 backend (the MLX90640 is done, §3.5; the 90642 shares its
+  protocol family and should slot into the same driver shape).
 - Frame recording to SD/flash (history is a RAM ring buffer only).
 - Multi-camera aggregation, cloud services, TLS everywhere, OTA updates
   (all roadmap material).
@@ -274,6 +275,9 @@ class ThermalBackend {
   virtual bool begin(const BackendCfg& cfg) = 0;   // non-blocking after return
   virtual bool setFps(float fps) = 0;              // best effort; report actual
   virtual bool setFilters(const FilterCfg& f);     // default: no-op (unsupported)
+  virtual bool setEmissivity(float e);             // live apply, default: unsupported
+  virtual bool setOffsetC(float c);                // live apply, default: unsupported
+  virtual bool setTuning(const BackendCfg& cfg);   // sensor-specific knobs, default: unsupported
   virtual bool readFrame(uint16_t* out, uint32_t timeout_ms) = 0; // canonical K×10
   virtual float actualFps() const;
   virtual uint32_t sourceEdges() const;            // D_READY ISR count (bring-up aid)
@@ -282,13 +286,15 @@ class ThermalBackend {
 ThermalBackend* createBackend();    // registry / factory
 ```
 
-- A registry + factory selects the backend (v1: compile-time; NVS selection is roadmap).
-- **Scaling is pre-baked inside each backend**: MI48 raw is already K×10; a
-  future MLX90640 backend would apply its object-temperature formula and
-  normalize to the same canonical `uint16` K×10. The pipeline, rule engine,
-  wire protocol, and UI never learn which sensor is attached.
+- A registry + factory selects the backend (v1: compile-time per build env,
+  `FW_BACKEND_MI48` / `FW_BACKEND_MLX90640` / `FW_BACKEND_DUMMY`; NVS
+  selection is roadmap).
+- **Scaling is pre-baked inside each backend**: MI48 raw is already K×10; the
+  MLX90640 backend applies its object-temperature formula and normalizes to
+  the same canonical `uint16` K×10. The pipeline, rule engine, wire protocol,
+  and UI never learn which sensor is attached.
 - Two acquisition styles are supported: PUSH (MI48: D_READY interrupt → SPI
-  burst) and POLLED (MLX90640-style: I²C, no strobe; capture task runs on a
+  burst) and POLLED (MLX90640: I²C data-ready polling; capture task runs on a
   timer). FrameHub and everything downstream are identical for both.
 - `GET /api/cameras` exposes caps; the UI sizes its canvas from them.
 
@@ -315,6 +321,45 @@ ThermalBackend* createBackend();    // registry / factory
   whenever a new temporal strength is written (the module auto-clears it
   after ~40 ms of filter re-initialisation). Settings are NVS-persisted and
   applied live from the UI (PUT /api/config, no reboot).
+
+### 3.5 MLX90640 backend specifics
+
+- I²C-polled driver (`camera/mlx90640.cpp`) on top of pure, host-tested
+  calibration math (`camera/mlx90640_math.h`, differential-tested against the
+  vendored Melexis reference under `test/third_party/melexis/`).
+- Continuous measurement (TV) mode: one subpage lands in RAM every 1/RR s;
+  a composited full frame refreshes at RR/2. The readout must fit inside ONE
+  subpage period, so the refresh rate is capped at 32 Hz subpage (~16 fps
+  full-frame) by I²C bus timing — `setFps()` targets the full-frame rate and
+  programs ~2× it.
+- Pixel codes are two's-complement **signed** 16-bit values (reference casts
+  `int16_t`); ambient pixels sit a few LSBs around zero. Reading them
+  unsigned maps most of a normal scene to +65k codes (~+1200 °C) — regression
+  tested.
+- Ta refreshes at half the subpage rate: the math core updates only the fresh
+  pixel half on a persistent buffer and carries the other over (same scheme as
+  Melexis's GetImage/CalculateTo pair).
+- DPC: EE-flagged bad pixels plus per-frame out-of-spec outliers are median-
+  corrected; systemic garbage (>32 outliers) discards the frame. Toggleable
+  live (`mlx_dpc_enabled`).
+- **Filtering is implemented in software** (the sensor has no built-in
+  filters): `camera/mlx90640_filter.h` maps the same `FilterCfg` contract onto
+  on-device processing — temporal strength → per-pixel EMA with
+  α = exp(−strength/4096); rolling average N → EMA with α = 2/(N+1) (the
+  standard exponential approximation of an N-frame moving average, chosen so
+  memory stays flat regardless of N); both active → the cascade's dominant
+  time constant is its slower stage (α_eq = min). Median enable + kernel →
+  spatial median with clamp-to-edge neighbourhoods. One persistent state
+  buffer per pixel (768 px), seeded from unfiltered data on boot/filter
+  change; applied after DPC so dead pixels never feed the filter state.
+- Tuning knobs (`BackendCfg`, NVS-persisted, live-applied via `setTuning()`):
+  read pattern (auto = calibration default / chess / interleaved — ctrl1 bit
+  12), DPC on/off, Tr offset vs ambient (reflected-temperature model term,
+  Melexis example: Ta − 8 °C). Emissivity and whole-frame offset apply from
+  the next frame via `setEmissivity()` / `setOffsetC()`.
+- Bring-up diagnostics: bus scan, device-ID words, double-read calibration
+  dump comparison (bus integrity), torn-frame guard on decoded Ta/Vdd,
+  per-event raw/decoded logging — all behind `FW_LOG_LEVEL`.
 
 ---
 
@@ -537,7 +582,9 @@ frameworks, no build step:
 - **Rules editor**: form per §5.1 incl. webhook URL/method/body/headers and
   Test button.
 - **Config panel**: fps, check cadence, emissivity/offset, sensor filtering
-  controls (§3.4), hostname, LED, auth token, WiFi provisioning.
+  controls (§3.4), MLX90640 tuning — read pattern / DPC / Tr offset (§3.5,
+  shown only when that backend is running), hostname, LED, auth token, WiFi
+  provisioning.
 - **Event log**: recent webhook firings with state.
 - Everything degrades gracefully: a backgrounded tab simply stops consuming;
   latest-wins handles it server-side.
@@ -720,7 +767,7 @@ each one is independently shippable.
 
 Later (no order committed):
 
-- MLX90640/MLX90642 backend (exercises the POLLED source path).
+- MLX90642 backend (the 90640 already exercises the POLLED source path, §3.5).
 - Rate-of-rise metric (`°C/s`) — likely the stronger early-warning signal for
   connector failures.
 - Webhook HMAC signing; multi-destination fan-out per rule.

@@ -127,6 +127,23 @@ bool MI48::setFilters(const FilterCfg& f) {
   return ok;
 }
 
+bool MI48::setEmissivity(float e) {
+  if (!(e > 0.0f && e <= 1.0f)) return false;
+  // Integer percent in the register (same encoding as begin()).
+  const uint8_t v = static_cast<uint8_t>(constrain(static_cast<long>(lround(e * 100)), 1, 100));
+  const bool ok = regWrite(REG_EMISSIVITY, v);
+  FW_LOG(FW_L_INFO, "cam", "emissivity: %u%% -> %s", (unsigned)v, ok ? "ok" : "I2C write FAILED");
+  return ok;
+}
+
+bool MI48::setOffsetC(float c) {
+  const int32_t lsb = static_cast<int32_t>(lround(c / 0.05f)); // deg C == K for a difference
+  if (lsb < -127 || lsb > 127) return false; // outside the register's signed range
+  const bool ok = regWrite(REG_OFFSET_CORR, static_cast<uint8_t>(lsb));
+  FW_LOG(FW_L_INFO, "cam", "offset correction: %+.2f C (%d LSB) -> %s", c, (int)lsb, ok ? "ok" : "I2C write FAILED");
+  return ok;
+}
+
 bool MI48::begin(const BackendCfg& cfg) {
   self_ = this;
 

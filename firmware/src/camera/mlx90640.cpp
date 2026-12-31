@@ -158,8 +158,19 @@ bool MLX90640::begin(const BackendCfg& cfg) {
     FW_LOG(FW_L_INFO, "cam", "bad pixels: none");
   }
   emissivity_ = (cfg.emissivity > 0.0f && cfg.emissivity <= 1.0f) ? cfg.emissivity : 1.0f;
-  FW_LOG(FW_L_INFO, "cam", "emissivity %.2f, Tr = Ta + %.0f C (v1 default)", emissivity_, tr_offset_c_);
+  offset_corr_c_ = cfg.offset_corr_c;
+  tr_offset_c_ = cfg.mlx_tr_offset_c;
+  dpc_enabled_ = cfg.mlx_dpc_enabled;
+  pattern_sel_ = (cfg.mlx_read_pattern == 0 || cfg.mlx_read_pattern == 1) ? cfg.mlx_read_pattern : -1;
+  f_ = cfg.filters; // persistent filter prefs from NVS (DESIGN.md §8); software on this sensor
+  flt_valid_ = false;
+  FW_LOG(FW_L_INFO, "cam", "emissivity %.2f, offset %+.1f C, Tr = Ta + %.0f C, dpc=%d pattern=%s",
+         emissivity_, offset_corr_c_, tr_offset_c_, (int)dpc_enabled_,
+         pattern_sel_ < 0 ? "auto" : (pattern_sel_ == 1 ? "chess" : "interleaved"));
 
+  if (!writeCtrl1(pattern_sel_)) {
+    FW_LOG(FW_L_WARN, "cam", "ctrl1 write failed - sensor keeps its POR config");
+  }
   if (!setFps(cfg.fps_target)) {
     FW_LOG(FW_L_WARN, "cam", "refresh-rate write failed - sensor keeps its POR default");
   }
@@ -193,6 +204,33 @@ void MLX90640::end() {
 // period; that is the fastest rate this bus can sustain cleanly.
 constexpr float kMaxSubpageHz = 32.0f;
 
+// pattern_sel: -1 auto = the calibration default, 0 interleaved, 1 chess.
+bool MLX90640::writeCtrl1(int pattern_sel) {
+  uint16_t reg = 0;
+  if (!readReg(REG_CTRL1, reg)) return false;
+  const uint16_t reg_orig = reg;
+  // Run at the resolution AND pattern the part was calibrated with (datasheet
+  // §10.6 NOTE1: chess-calibrated parts behave best in chess mode). This part's
+  // POR config (ctrl1=0x0380) ran 16-bit / interleaved and produced a ~4x Vdd
+  // error — the raw values are only valid at the calibrated settings.
+  reg = static_cast<uint16_t>((reg & ~(0x3u << 10)) | ((params_.resolutionEe & 0x3u) << 10));
+  const bool chess = (pattern_sel < 0) ? params_.calibChess : (pattern_sel == 1);
+  if (chess) reg |= 0x1000u;
+  else       reg &= ~0x1000u;
+  // Enable subpage (TV) mode — Table 6 working-mode bit 0. The datasheet
+  // default (0x1901) has it set, but THIS part's POR config cleared it:
+  // single-page mode measures only subpage 0 forever (sp stuck at 0, and the
+  // subpage-1 aux words CP SP1 / PTAT / VDD frozen — observed on hardware).
+  // Bit 3 (repeat) stays clear -> subpages alternate; bit 4 (select) = 0.
+  reg |= 0x0001u;
+  reg &= ~0x0008u;
+  const bool ok = i2cWriteReg(REG_CTRL1, reg);
+  FW_LOG(FW_L_INFO, "cam", "ctrl1: pattern=%s (calibration: %s), ctrl1 0x%04X -> 0x%04X%s",
+         chess ? "chess" : "interleaved", params_.calibChess ? "chess" : "interleaved",
+         (unsigned)reg_orig, (unsigned)reg, ok ? "" : " WRITE FAILED");
+  return ok;
+}
+
 bool MLX90640::setFps(float fps) {
   if (fps <= 0.0f) return false;
   // §10.4: the programmed refresh rate is the PER-SUBPAGE update rate, so a
@@ -210,34 +248,83 @@ bool MLX90640::setFps(float fps) {
     }
   }
 
-  uint16_t reg = 0;
-  if (!readReg(REG_CTRL1, reg)) return false;
-  const uint16_t reg_orig = reg;
-  // Run at the resolution AND pattern the part was calibrated with (datasheet
-  // §10.6 NOTE1: chess-calibrated parts behave best in chess mode). This part's
-  // POR config (ctrl1=0x0380) ran 16-bit / interleaved and produced a ~4x Vdd
-  // error — the raw values are only valid at the calibrated settings.
-  reg = static_cast<uint16_t>((reg & ~(0x3u << 10)) | ((params_.resolutionEe & 0x3u) << 10));
-  if (params_.calibChess) reg |= 0x1000u;
-  else                    reg &= ~0x1000u;
-  // Enable subpage (TV) mode — Table 6 working-mode bit 0. The datasheet
-  // default (0x1901) has it set, but THIS part's POR config cleared it:
-  // single-page mode measures only subpage 0 forever (sp stuck at 0, and the
-  // subpage-1 aux words CP SP1 / PTAT / VDD frozen — observed on hardware).
-  // Bit 3 (repeat) stays clear -> subpages alternate; bit 4 (select) = 0.
-  reg |= 0x0001u;
-  reg &= ~0x0008u;
   // Refresh field is bits [9:7] — the mask MUST be shifted to match (a bare
   // ~0x38 clears bits 3-4 and leaves stale rate bits in place; observed on
   // hardware: a "32 Hz" write silently stayed at the retained 64 Hz).
+  uint16_t reg = 0;
+  if (!readReg(REG_CTRL1, reg)) return false;
   const uint16_t next = static_cast<uint16_t>((reg & ~(0x3u << 7)) | (static_cast<uint16_t>(best) << 7));
   const bool ok = i2cWriteReg(REG_CTRL1, next);
   subpage_hz_ = kRefreshRates[best];
-  FW_LOG(FW_L_INFO, "cam", "refresh: target full-frame %.1f Hz -> %g Hz subpage (full ~%g Hz)%s, ctrl1 0x%04X -> 0x%04X%s",
+  FW_LOG(FW_L_INFO, "cam", "refresh: target full-frame %.1f Hz -> %g Hz subpage (full ~%g Hz)%s, ctrl1 0x%04X%s",
          fps, subpage_hz_, subpage_hz_ / 2.0f,
          (2.0f * fps > kMaxSubpageHz + 1e-6f) ? " [capped: I2C readout timing]" : "",
-         (unsigned)reg_orig, (unsigned)next, ok ? "" : " WRITE FAILED");
+         (unsigned)next, ok ? "" : " WRITE FAILED");
   return ok;
+}
+
+bool MLX90640::setFilters(const FilterCfg& f) {
+  const bool changed = !(f == f_);
+  f_ = f;
+  if (changed) flt_valid_ = false; // reseed the temporal state with unfiltered data
+  FW_LOG(FW_L_INFO, "cam", "filters (software): temporal=%d strength=%u rollavg=%d n=%u median=%s%s",
+         (int)f.temporal_enable, (unsigned)f.temporal_strength, (int)f.rollavg_enable,
+         (unsigned)f.rollavg_frames, f.median_enable ? (f.median_kernel ? "5x5" : "3x3") : "off",
+         changed ? "" : " (unchanged)");
+  return true;
+}
+
+bool MLX90640::setEmissivity(float e) {
+  if (!(e > 0.0f && e <= 1.0f)) return false;
+  emissivity_ = e; // takes effect from the next frame (calculateTo input)
+  FW_LOG(FW_L_INFO, "cam", "emissivity: %.2f (applies from the next frame)", e);
+  return true;
+}
+
+bool MLX90640::setOffsetC(float c) {
+  if (!(c >= -50.0f && c <= 50.0f)) return false; // sane whole-frame offset range
+  offset_corr_c_ = c; // takes effect from the next frame (canonicalization step)
+  FW_LOG(FW_L_INFO, "cam", "offset correction: %+.1f C (applies from the next frame)", c);
+  return true;
+}
+
+bool MLX90640::setTuning(const BackendCfg& cfg) {
+  dpc_enabled_ = cfg.mlx_dpc_enabled; // read per frame — takes effect immediately
+  tr_offset_c_ = cfg.mlx_tr_offset_c; // calculateTo input from the next frame
+  bool ok = true;
+  if (cfg.mlx_read_pattern != pattern_sel_) {
+    const int sel = (cfg.mlx_read_pattern == 0 || cfg.mlx_read_pattern == 1) ? cfg.mlx_read_pattern : -1;
+    pattern_sel_ = sel;
+    ok &= writeCtrl1(sel); // rewrites resolution+pattern+TV bits, keeps the refresh field
+  }
+  FW_LOG(FW_L_INFO, "cam", "tuning: dpc=%d tr_offset=%.0f C pattern=%s -> %s",
+         (int)dpc_enabled_, tr_offset_c_,
+         pattern_sel_ < 0 ? "auto" : (pattern_sel_ == 1 ? "chess" : "interleaved"), ok ? "ok" : "PARTIAL FAIL");
+  return ok;
+}
+
+void MLX90640::applyTemporal() {
+  // Effective per-frame blend toward the fresh composite frame (to_):
+  //   temporal only -> a = exp(-strength/4096)
+  //   rollavg only  -> a = 2/(N+1)  (EMA approximation of an N-frame moving avg)
+  //   both          -> min(a_t, a_r): the cascade's dominant time constant is
+  //                    set by its slower stage (see combinedAlpha)
+  float a;
+  if (f_.temporal_enable && f_.rollavg_enable) {
+    const int n = (f_.rollavg_frames >= 1) ? f_.rollavg_frames : 1;
+    a = fw::mlx::combinedAlpha(f_.temporal_strength, n);
+  } else if (f_.temporal_enable) {
+    a = fw::mlx::temporalAlpha(f_.temporal_strength);
+  } else {
+    const int n = (f_.rollavg_frames >= 1) ? f_.rollavg_frames : 1;
+    a = fw::mlx::rollavgAlpha(n);
+  }
+  if (!flt_valid_) { // first frame after boot / filter change: seed, don't blend from zero
+    std::memcpy(flt_, to_, sizeof(flt_));
+    flt_valid_ = true;
+    return;
+  }
+  for (int i = 0; i < fw::mlx::kPixels; ++i) flt_[i] = a * to_[i] + (1.0f - a) * flt_[i];
 }
 
 float MLX90640::actualFps() const {
@@ -344,9 +431,21 @@ bool MLX90640::readFrame(uint16_t* out, uint32_t timeout_ms) {
     }
   }
 
-  // 8) Canonical form: Kelvin x 10 (DESIGN.md §4.1).
+  // 7b) Software filter chain — this sensor has no built-in filters, so the
+  //     same FilterCfg contract as MI48 is implemented on-device (see
+  //     camera/mlx90640_filter.h): temporal EMA -> spatial median. DPC ran
+  //     first so dead pixels never feed the filter state.
+  const float* src = to_;
+  if (f_.temporal_enable || f_.rollavg_enable) { applyTemporal(); src = flt_; }
+  if (f_.median_enable) {
+    fw::mlx::medianGrid(src, fw::mlx::kCols, fw::mlx::kRows, f_.median_kernel ? 5 : 3, med_);
+    src = med_;
+  }
+
+  // 8) Canonical form: Kelvin x 10 (DESIGN.md §4.1), plus the whole-frame
+  //    offset correction (deg C == K for a difference).
   for (int i = 0; i < fw::mlx::kPixels; ++i) {
-    const int32_t v = static_cast<int32_t>(lround((to_[i] + 273.15f) * 10.0f));
+    const int32_t v = static_cast<int32_t>(lround((src[i] + offset_corr_c_ + 273.15f) * 10.0f));
     out[i] = static_cast<uint16_t>(v < 0 ? 0 : (v > 65535 ? 65535 : v));
   }
 

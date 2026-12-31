@@ -14,6 +14,8 @@ public:
   void end() override;
   bool setFps(float fps) override;
   bool setFilters(const FilterCfg& f) override;
+  bool setEmissivity(float e) override;
+  bool setOffsetC(float c) override;
   bool readFrame(uint16_t* out, uint32_t timeout_ms) override;
   float actualFps() const override;
   uint32_t sourceEdges() const override { return ready_edges_; }

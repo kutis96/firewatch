@@ -197,6 +197,9 @@ void setup() {
   bc.header_mode = sys.mi48_header_mode;
   bc.spi_hz = sys.mi48_spi_hz;
   bc.ready_poll = sys.mi48_ready_poll;
+  bc.mlx_read_pattern = sys.mlx_read_pattern;
+  bc.mlx_dpc_enabled = sys.mlx_dpc_enabled;
+  bc.mlx_tr_offset_c = sys.mlx_tr_offset_c;
   bc.filters = sys.filters;
 
   g_cam = createBackend();

@@ -25,6 +25,11 @@ struct SystemConfig {
   uint32_t mi48_spi_hz = 20000000;  // SPI readout clock (wiring-experiment knob)
   int mi48_ready_poll = 0;          // 0 = D_READY pin, 1 = poll STATUS.DATA_READY over I2C
 
+  // MLX90640 tuning (ignored by other backends):
+  int mlx_read_pattern = -1;        // -1 auto (calibration default), 0 interleaved, 1 chess
+  bool mlx_dpc_enabled = true;      // defective-pixel correction on the To buffer
+  float mlx_tr_offset_c = -8.0f;    // reflected temp Tr = Ta + offset (Melexis example: Ta-8)
+
   FilterCfg filters;                 // sensor filtering (generic; backend maps what it supports)
 };
 

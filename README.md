@@ -21,12 +21,15 @@ anybody?) and remotely shut them down before they catch fire.
   coordinates, evaluated at a configurable cadence.
 - **Webhooks**: per-rule URL, HTTP method, optional payload template,
   optional headers — all configurable from the UI, with a test button.
-- **Sensor filtering controls**: the MI48's temporal / rolling-average /
-  median filters are exposed in the UI (enable + strength/frame-count/kernel),
-  NVS-persisted and applied live — no reboot.
-- **Pluggable camera backends**: v1 ships the Waveshare module (Meridian
-  MI48xx, 80×62 LWIR, up to 25 fps); the backend interface accommodates
-  MLX90640/42-style sensors later without touching the pipeline or UI.
+- **Sensor filtering controls**: temporal / rolling-average / median filters
+  are exposed in the UI (enable + strength/frame-count/kernel), NVS-persisted
+  and applied live — no reboot. MI48 uses its hardware filter registers;
+  the MLX90640 has none, so the same controls drive on-device software
+  smoothing (EMA temporal stages + spatial median) with identical semantics.
+- **Pluggable camera backends**: ships the Waveshare module (Meridian MI48xx,
+  80×62 LWIR, up to 25 fps) and the Melexis MLX90640 (32×24 LWIR, I²C,
+  ~16 fps composited); one backend per build env, selected at compile time —
+  the pipeline, UI, and rule engine never learn which sensor is attached.
 - **Vanilla JS UI**, served from the device. No build step, no framework.
 
 ## Hardware
@@ -34,7 +37,8 @@ anybody?) and remotely shut them down before they catch fire.
 | Part | Notes |
 |---|---|
 | ESP32 dev board (ESP32-WROOM-32) | any board exposing the GPIOs below |
-| Waveshare Thermal Camera Module (44°) | 80×62 LWIR, SPI/I²C, up to 25 fps |
+| Waveshare Thermal Camera Module (44°) | 80×62 LWIR, SPI/I²C, up to 25 fps (`esp32dev` build) |
+| GY-MCU90640 breakout (Melexis MLX90640) | 32×24 LWIR, I²C only; PS pin tied low so the on-board MCU stays out of the bus (`esp32dev_mlx` build) |
 | 10 kΩ resistor | pull-up on `nRESET` (keeps camera out of reset while ESP32 boots) |
 | 2× 4.7 kΩ resistors | I²C pull-ups, if your camera HAT lacks them |
 | Tactile button | factory reset / WiFi re-provisioning (GPIO13 → GND, internal pull-up — no external parts needed) |
@@ -53,6 +57,10 @@ boot-safety analysis.
 | MOSI | GPIO23 | | SDA | GPIO32 (+4.7 k pull-up) |
 | SS   | GPIO21 | | SCL | GPIO33 (+4.7 k pull-up) |
 | VCC  | 3V3 | | GND | GND |
+
+**MLX90640 (GY-MCU90640 breakout)**: I²C only — SDA → GPIO32, SCL →
+GPIO33 (same bus pins as the MI48), VCC/GND; no SPI lines. The PS pin must
+be tied low so the breakout's on-board MCU does not share the bus.
 
 WiFi credentials are never hardcoded, and the device never changes network
 mode on its own. First boot opens an open access point `firewatch-xxxx` —
@@ -117,6 +125,10 @@ pio test -e native
 # backend (32×24 @ ~8.7 fps) selected at compile time
 pio run -e esp32dev_dummy
 
+# MLX90640 build (GY-MCU90640 breakout on I²C, SDA→GPIO32 / SCL→GPIO33,
+# PS tied low): same pipeline/UI/rules, different driver + frame size
+pio run -e esp32dev_mlx
+
 # OTA-enabled build: the only env that compiles in POST /api/ota and the
 # A/B boot guard — off by default, because on an untrusted LAN the OTA
 # endpoint is the largest attack surface (see DESIGN.md §10 M3)
@@ -132,9 +144,9 @@ pio run -e esp32dev_ota
 
 ## Roadmap (v1.1+)
 
-- **More sensor backends**: MLX90640/MLX90642 (32×24 / 32×32 LWIR) — the
-  backend interface already accommodates polled-style sensors; nothing else
-  in the stack changes.
+- **More sensor backends**: MLX90642 (32×32 LWIR) — the MLX90640 is done;
+  the 90642 shares its protocol family and should slot into the same driver
+  shape without touching the pipeline or UI.
 - Rate-of-rise (°C/s) metric — often the stronger early-warning signal for
   failing connectors than absolute temperature.
 - Webhook HMAC signing and multi-destination fan-out per rule.

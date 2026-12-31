@@ -394,6 +394,9 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     sys["offset_corr_c"] = s.offset_corr_c;
     sys["mi48_spi_hz"] = s.mi48_spi_hz;
     sys["mi48_ready_poll"] = s.mi48_ready_poll;
+    sys["mlx_read_pattern"] = s.mlx_read_pattern;   // MLX90640 tuning (UI shows it for that backend only)
+    sys["mlx_dpc_enabled"] = s.mlx_dpc_enabled;
+    sys["mlx_tr_offset_c"] = s.mlx_tr_offset_c;
     JsonObject fl = doc["filters"].to<JsonObject>();
     fl["temporal_enable"] = s.filters.temporal_enable;
     fl["temporal_strength"] = s.filters.temporal_strength;
@@ -421,18 +424,52 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
     const JsonVariant sysj = doc["system"];
     if (sysj && sysj.is<JsonObject>()) {
       auto s = cfg_->system();
+      bool fps_changed = false, emis_changed = false, offc_changed = false, tuning_changed = false;
       if (const char* v = sysj["hostname"].as<const char*>()) snprintf(s.hostname, sizeof(s.hostname), "%s", v);
       s.led_gpio = static_cast<uint8_t>(sysj["led_gpio"] | s.led_gpio);
       s.led_active_low = sysj["led_active_low"] | s.led_active_low;
       s.auth_enabled = sysj["auth_enabled"] | s.auth_enabled;
       if (const char* v = sysj["token"].as<const char*>()) snprintf(s.token, sizeof(s.token), "%s", v);
-      s.fps_target = static_cast<float>(sysj["fps_target"] | s.fps_target);
+      // Read-then-compare: `|` falls back to the current value when a field is
+      // absent, so this also detects "did this request actually change it?"
+      { const float v = static_cast<float>(sysj["fps_target"] | s.fps_target); if (v != s.fps_target) { s.fps_target = v; fps_changed = true; } }
       s.check_interval_ms = static_cast<uint32_t>(sysj["check_interval_ms"] | s.check_interval_ms);
-      s.emissivity = static_cast<float>(sysj["emissivity"] | s.emissivity);
-      s.offset_corr_c = static_cast<float>(sysj["offset_corr_c"] | s.offset_corr_c);
+      { const float v = static_cast<float>(sysj["emissivity"] | s.emissivity); if (v != s.emissivity) { s.emissivity = v; emis_changed = true; } }
+      { const float v = static_cast<float>(sysj["offset_corr_c"] | s.offset_corr_c); if (v != s.offset_corr_c) { s.offset_corr_c = v; offc_changed = true; } }
+      // MI48 knobs that only take effect at boot (SPI init / frame gating):
       s.mi48_spi_hz = static_cast<uint32_t>(sysj["mi48_spi_hz"] | s.mi48_spi_hz);
       s.mi48_ready_poll = static_cast<int>(sysj["mi48_ready_poll"] | s.mi48_ready_poll);
-      if (cfg_->saveSystem(s)) changed = true;
+      { const int v = static_cast<int>(sysj["mlx_read_pattern"] | s.mlx_read_pattern); if (v != s.mlx_read_pattern) { s.mlx_read_pattern = v; tuning_changed = true; } }
+      { const bool v = sysj["mlx_dpc_enabled"] | s.mlx_dpc_enabled; if (v != s.mlx_dpc_enabled) { s.mlx_dpc_enabled = v; tuning_changed = true; } }
+      { const float v = static_cast<float>(sysj["mlx_tr_offset_c"] | s.mlx_tr_offset_c); if (v != s.mlx_tr_offset_c) { s.mlx_tr_offset_c = v; tuning_changed = true; } }
+      const bool saved = cfg_->saveSystem(s);
+      if (saved) changed = true;
+
+      // Live-apply what the running backend supports (no reboot). Backends
+      // without a knob keep the interface default no-op and report false.
+      if (cam_ && saved) {
+        if (fps_changed) {
+          const bool ok = cam_->setFps(s.fps_target);
+          FW_LOG(ok ? FW_L_INFO : FW_L_WARN, "web", "live apply: fps=%.1f -> %s", s.fps_target, ok ? "ok" : "unsupported/failed");
+        }
+        if (emis_changed) {
+          const bool ok = cam_->setEmissivity(s.emissivity);
+          FW_LOG(ok ? FW_L_INFO : FW_L_WARN, "web", "live apply: emissivity=%.2f -> %s", s.emissivity, ok ? "ok" : "unsupported/failed");
+        }
+        if (offc_changed) {
+          const bool ok = cam_->setOffsetC(s.offset_corr_c);
+          FW_LOG(ok ? FW_L_INFO : FW_L_WARN, "web", "live apply: offset=%+.1f C -> %s", s.offset_corr_c, ok ? "ok" : "unsupported/failed");
+        }
+        if (tuning_changed) {
+          BackendCfg bc{}; // carrier for the sensor-specific knobs only
+          bc.mlx_read_pattern = s.mlx_read_pattern;
+          bc.mlx_dpc_enabled = s.mlx_dpc_enabled;
+          bc.mlx_tr_offset_c = s.mlx_tr_offset_c;
+          const bool ok = cam_->setTuning(bc);
+          FW_LOG(ok ? FW_L_INFO : FW_L_WARN, "web", "live apply: tuning pattern=%d dpc=%d tr_off=%.1f C -> %s",
+                 s.mlx_read_pattern, (int)s.mlx_dpc_enabled, s.mlx_tr_offset_c, ok ? "ok" : "unsupported/failed");
+        }
+      }
     }
 
     // Sensor filtering: merge into current config, persist, and apply LIVE to
@@ -620,10 +657,18 @@ void WebServer::begin(ConfigStore& cfg, FrameHub& hub, HistoryRing& hist, RulesS
 void WebServer::broadcasterTask(void* arg) {
   auto* self = static_cast<WebServer*>(arg);
   static uint8_t outbuf[FW_ENVELOPE_SIZE + MAX_PIXELS * sizeof(uint16_t)];
+  uint32_t lastGen = 0; // hub generation already sent (0 = nothing yet)
 
   for (;;) {
-    vTaskDelay(20); // ~50 fps broadcast cap; slow clients drop frames by design
+    vTaskDelay(20); // delivery-latency cap: a new frame reaches clients within ~20 ms
     if (!g_wsLive || g_wsLive->count() == 0) continue; // no listeners: skip the copy entirely
+
+    // Never re-broadcast a stale frame: send only when a NEW frame has been
+    // published since the last broadcast. A fixed-timer resend inflated the
+    // client's "recv fps" (~45/s) above the sensor's real capture rate (~30/s)
+    // with duplicate frames — the UI must not see more than we can capture.
+    const uint32_t gen = self->hub_->generation();
+    if (gen == lastGen) continue;
 
     // Drop, don't OOM: each in-flight frame pins a ~10 KB heap buffer until
     // every client has sent it. If the heap is tight (stalled clients,
@@ -651,5 +696,6 @@ void WebServer::broadcasterTask(void* arg) {
     }
     const auto status = g_wsLive->binaryAll(buf);
     if (status != AsyncWebSocket::ENQUEUED) self->ws_drops_++; // some client(s) dropped it
+    lastGen = gen; // latest-wins: a client that missed it is already behind
   }
 }

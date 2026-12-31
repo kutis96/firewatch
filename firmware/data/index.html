@@ -151,7 +151,22 @@
             </select>
           </label>
         </div>
-        <p class="hint">Applied live (no reboot). Higher temporal strength = steadier readout but ghosting on fast changes; the sensor re-initializes its temporal filter on every change.</p>
+        <p class="hint">Applied live (no reboot). MI48: hardware filters in the module controller — higher temporal strength = steadier readout but ghosting on fast changes. MLX90640: implemented as on-device smoothing (the sensor has no built-in filter) — temporal strength and rolling average are exponential smoothers (higher = steadier, laggier), median is a spatial 3×3/5×5.</p>
+      </fieldset>
+      <fieldset class="span2 hidden" id="mlx-tuning">
+        <legend>MLX90640 tuning</legend>
+        <div class="row4">
+          <label>Read pattern
+            <select id="cf-mlxpat">
+              <option value="-1" selected>Auto (calibration)</option>
+              <option value="1">Chess</option>
+              <option value="0">Interleaved</option>
+            </select>
+          </label>
+          <label class="check"><input type="checkbox" id="cf-mlx-dpc" checked> Defective-pixel correction (DPC)</label>
+          <label>Tr offset vs ambient (°C) <input type="number" id="cf-mlx-tr" value="-8" step="1" min="-50" max="50"></label>
+        </div>
+        <p class="hint">Read pattern: keep the sensor in its calibration pattern for best accuracy; a different pattern applies an interleaved-mode correction. Tr offset feeds the reflected-temperature model (matters when emissivity &lt; 1); keep near −8 unless you know your enclosure.</p>
       </fieldset>
       <label>LED GPIO <input type="number" id="cf-ledgpio" value="2" min="0" max="39"></label>
       <label class="check"><input type="checkbox" id="cf-ledlow"> LED active-low</label>

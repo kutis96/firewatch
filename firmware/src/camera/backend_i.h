@@ -33,6 +33,15 @@ struct FilterCfg {
   uint8_t median_kernel = 0;         // 0 = 3x3, 1 = 5x5
 };
 
+inline bool operator==(const FilterCfg& a, const FilterCfg& b) {
+  return a.temporal_enable == b.temporal_enable &&
+         a.temporal_strength == b.temporal_strength &&
+         a.rollavg_enable == b.rollavg_enable &&
+         a.rollavg_frames == b.rollavg_frames &&
+         a.median_enable == b.median_enable &&
+         a.median_kernel == b.median_kernel;
+}
+
 struct BackendCfg {
   float fps_target = 25.0f;
   float emissivity = 0.95f;   // 0..1, applied if the sensor supports it
@@ -45,6 +54,10 @@ struct BackendCfg {
                               // subpage period — otherwise we read RAM while it is being overwritten
                               // (torn frames: garbage Ta/Vdd and hot-pixel outliers).
   int ready_poll = 0;         // MI48: 0 = D_READY pin, 1 = poll STATUS.DATA_READY over I2C
+  // MLX90640 tuning (ignored by other backends):
+  int mlx_read_pattern = -1;   // -1 auto (calibration default), 0 interleaved, 1 chess
+  bool mlx_dpc_enabled = true; // defective-pixel correction on the To buffer
+  float mlx_tr_offset_c = -8.0f; // reflected temp Tr = Ta + offset (Melexis example: Ta-8)
   FilterCfg filters;           // sensor filtering; best-effort per backend
 };
 
@@ -61,8 +74,20 @@ public:
   virtual bool setFps(float fps) = 0;
 
   // Apply filtering controls live (no restart). Backends without support keep
-  // the default no-op and return false; the pipeline does not care.
+  // the default no-op and return false; the pipeline does not care. MI48 maps
+  // these onto hardware filter registers; MLX90640 implements them in software
+  // on-device (see camera/mlx90640_filter.h).
   virtual bool setFilters(const FilterCfg& f) { (void)f; return false; }
+
+  // Apply radiometric parameters live (no restart). Backends without support
+  // keep the default no-op and return false.
+  virtual bool setEmissivity(float e) { (void)e; return false; }
+  virtual bool setOffsetC(float c) { (void)c; return false; }
+
+  // Apply sensor-specific tuning knobs carried in BackendCfg live (no restart)
+  // — MLX90640: read pattern, DPC, Tr offset. Same contract as setFilters():
+  // apply what you support, ignore the rest.
+  virtual bool setTuning(const BackendCfg& cfg) { (void)cfg; return false; }
 
   // Wait up to timeout_ms for the next frame and copy width*height canonical
   // values into out (row-major). Returns false on timeout or sensor error.

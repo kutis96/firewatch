@@ -487,6 +487,15 @@ async function loadConfig() {
   $("cf-ravg").checked = !!fl.rollavg_enable;
   $("cf-ravgn").value = fl.rollavg_frames != null ? fl.rollavg_frames : 4;
   $("cf-med").value = fl.median_enable ? (fl.median_kernel ? "5" : "3") : "off";
+  // MLX90640 tuning: persisted on every build, but the fieldset is only shown
+  // when that backend is actually running.
+  $("cf-mlxpat").value = String(c.system.mlx_read_pattern != null ? c.system.mlx_read_pattern : -1);
+  $("cf-mlx-dpc").checked = c.system.mlx_dpc_enabled !== false;
+  $("cf-mlx-tr").value = c.system.mlx_tr_offset_c != null ? c.system.mlx_tr_offset_c : -8;
+  try {
+    const cam = await api("GET", "/api/cameras");
+    $("mlx-tuning").classList.toggle("hidden", cam.name !== "mlx90640");
+  } catch (_) { $("mlx-tuning").classList.add("hidden"); }
   $("wf-ssid").value = c.wifi.ssid || "";
   // A stored SSID with no stored password means the saved network IS open:
   // surface that as the checkbox state so Apply is a no-op away from it.
@@ -504,6 +513,9 @@ $("sysform").addEventListener("submit", async (e) => {
     emissivity: +$("cf-emis").value, offset_corr_c: +$("cf-off").value,
     led_gpio: +$("cf-ledgpio").value, led_active_low: $("cf-ledlow").checked,
     auth_enabled: $("cf-authen").checked, token: $("cf-token").value,
+    mlx_read_pattern: +$("cf-mlxpat").value,
+    mlx_dpc_enabled: $("cf-mlx-dpc").checked,
+    mlx_tr_offset_c: +$("cf-mlx-tr").value || 0,
   }, filters: {
     temporal_enable: $("cf-ftemp").checked,
     temporal_strength: Math.max(0, Math.min(65535, +$("cf-tstr").value || 0)),

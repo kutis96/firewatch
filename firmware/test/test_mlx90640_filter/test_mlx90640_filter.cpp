@@ -26,8 +26,18 @@ void test_temporal_alpha_monotonic(void) {
 }
 
 void test_temporal_alpha_anchor(void) {
-  // strength = 4096 -> exp(-1), the mapping's anchor point.
-  TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.367879f, temporalAlpha(4096));
+  // strength = 300 -> exp(-1), the mapping's anchor point.
+  TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.367879f, temporalAlpha(300));
+}
+
+void test_temporal_alpha_feel_scale(void) {
+  // The scale is anchored for a MI48-like feel: the default strength 50 must
+  // be a visible-but-mild effect (not raw), ~300 strong, ~1k heavy. This is
+  // what keeps tens-to-hundreds in the working range instead of needing
+  // thousands for any perceptible smoothing.
+  TEST_ASSERT_TRUE(temporalAlpha(50) > 0.8f);    // beta ~ 0.15: mild
+  TEST_ASSERT_TRUE(temporalAlpha(300) < 0.4f);   // strong
+  TEST_ASSERT_TRUE(temporalAlpha(1000) < 0.05f); // heavy
 }
 
 void test_rollavg_alpha_identity_at_one(void) {
@@ -117,6 +127,7 @@ int main(int, char**) {
   RUN_TEST(test_temporal_alpha_raw_at_zero);
   RUN_TEST(test_temporal_alpha_monotonic);
   RUN_TEST(test_temporal_alpha_anchor);
+  RUN_TEST(test_temporal_alpha_feel_scale);
   RUN_TEST(test_rollavg_alpha_identity_at_one);
   RUN_TEST(test_rollavg_alpha_monotonic);
   RUN_TEST(test_rollavg_alpha_anchor);

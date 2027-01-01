@@ -151,7 +151,7 @@
             </select>
           </label>
         </div>
-        <p class="hint">Applied live (no reboot). MI48: hardware filters in the module controller — higher temporal strength = steadier readout but ghosting on fast changes. MLX90640: implemented as on-device smoothing (the sensor has no built-in filter) — temporal strength and rolling average are exponential smoothers (higher = steadier, laggier), median is a spatial 3×3/5×5.</p>
+        <p class="hint">Applied live (no reboot). MI48: hardware filters in the module controller — higher temporal strength = steadier readout but ghosting on fast changes. MLX90640: implemented as on-device smoothing (the sensor has no built-in filter) — tens of strength ≈ mild, hundreds ≈ strong; median is a spatial 3×3/5×5. When both temporal and rolling average are enabled, the stronger stage dominates.</p>
       </fieldset>
       <fieldset class="span2 hidden" id="mlx-tuning">
         <legend>MLX90640 tuning</legend>

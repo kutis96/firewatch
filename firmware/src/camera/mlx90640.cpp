@@ -305,7 +305,7 @@ bool MLX90640::setTuning(const BackendCfg& cfg) {
 
 void MLX90640::applyTemporal() {
   // Effective per-frame blend toward the fresh composite frame (to_):
-  //   temporal only -> a = exp(-strength/4096)
+  //   temporal only -> a = exp(-strength/300)
   //   rollavg only  -> a = 2/(N+1)  (EMA approximation of an N-frame moving avg)
   //   both          -> min(a_t, a_r): the cascade's dominant time constant is
   //                    set by its slower stage (see combinedAlpha)

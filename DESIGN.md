@@ -345,13 +345,16 @@ ThermalBackend* createBackend();    // registry / factory
 - **Filtering is implemented in software** (the sensor has no built-in
   filters): `camera/mlx90640_filter.h` maps the same `FilterCfg` contract onto
   on-device processing — temporal strength → per-pixel EMA with
-  α = exp(−strength/4096); rolling average N → EMA with α = 2/(N+1) (the
-  standard exponential approximation of an N-frame moving average, chosen so
-  memory stays flat regardless of N); both active → the cascade's dominant
-  time constant is its slower stage (α_eq = min). Median enable + kernel →
-  spatial median with clamp-to-edge neighbourhoods. One persistent state
-  buffer per pixel (768 px), seeded from unfiltered data on boot/filter
-  change; applied after DPC so dead pixels never feed the filter state.
+  α = exp(−strength/300), anchored so tens ≈ mild, hundreds ≈ strong (a
+  MI48-like feel; an earlier /4096 anchor left the low end effectively raw);
+  rolling average N → EMA with α = 2/(N+1) (the standard exponential
+  approximation of an N-frame moving average, chosen so memory stays flat
+  regardless of N); both active → the cascade's dominant time constant is its
+  slower stage (α_eq = min — i.e. the stronger stage masks the weaker one).
+  Median enable + kernel → spatial median with clamp-to-edge neighbourhoods.
+  One persistent state buffer per pixel (768 px), seeded from unfiltered data
+  on boot/filter change; applied after DPC so dead pixels never feed the
+  filter state.
 - Tuning knobs (`BackendCfg`, NVS-persisted, live-applied via `setTuning()`):
   read pattern (auto = calibration default / chess / interleaved — ctrl1 bit
   12), DPC on/off, Tr offset vs ambient (reflected-temperature model term,

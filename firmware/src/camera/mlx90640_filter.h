@@ -8,11 +8,13 @@
 // maps the SAME generic FilterCfg contract onto on-device software:
 //
 //   temporal_enable + temporal_strength  -> per-pixel exponential moving
-//     average with alpha = exp(-strength / 4096): strength 0 is raw, higher
+//     average with alpha = exp(-strength / 300): strength 0 is raw, higher
 //     is steadier but laggier (same direction as the MI48 hardware IIR).
-//     Time constant ~ 4096/strength subpage events; the default strength 50
-//     is ~82 events (~2-3 s at the MLX's ~30 Hz readout) — visible noise
-//     reduction without hiding a real thermal event.
+//     The scale is anchored for a MI48-like feel — low tens give a visible
+//     but mild effect, hundreds strong smoothing:
+//       s=50   -> beta = 1-alpha ~ 0.15 (~-3 dB at Nyquist: mild)
+//       s=300  -> alpha = e^-1, beta ~ 0.63 (strong)
+//       s>=1k  -> beta > 0.97 (heavy; expect ghosting on fast changes)
 //   rollavg_enable + rollavg_frames N    -> EMA with alpha = 2/(N+1), the
 //     standard exponential approximation of an N-frame moving average. Chosen
 //     over a true MA ring buffer so memory stays flat regardless of N (the
@@ -32,9 +34,9 @@
 
 namespace fw::mlx {
 
-// strength 0 -> alpha 1 (raw); 4096 -> e^-1 ~ 0.37; 65535 -> ~0.02 (heavy).
+// strength 0 -> alpha 1 (raw); 300 -> e^-1 ~ 0.37; see the scale note above.
 inline float temporalAlpha(uint16_t strength) {
-  return std::exp(-static_cast<float>(strength) / 4096.0f);
+  return std::exp(-static_cast<float>(strength) / 300.0f);
 }
 
 // N=1 -> alpha 1 (identity: a 1-frame average is the frame itself).
